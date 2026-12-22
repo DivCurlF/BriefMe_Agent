@@ -226,9 +226,12 @@ def test_load_real_manual_headers():
 
 def test_route_and_path_and_tool():
     assert is_yongfeng_manual_align("对齐【永锋】废钢视觉质检实绩和人工检判结果")
+    assert is_yongfeng_manual_align("核对【永锋】人工检判表与视觉质检实绩，生成扣杂准确率表")
+    assert is_yongfeng_manual_align("比对永锋人工表扣杂准确率")
     assert not is_yongfeng_manual_align("下载 2026-09-01 的【永锋】检判原图")
     assert not is_yongfeng_manual_align("生成 2026-04-01 到 2026-04-07 的烧结矿颗粒度准确率报表")
     assert not is_yongfeng_manual_align("对齐盛隆人工检判结果")
+    assert not is_yongfeng_manual_align("永锋废钢扣杂准确率核对怎么用？")
     message = r"对齐【永锋】废钢 D:\BriefMe_Agent\废钢人工判定.xlsx"
     assert resolve_manual_path(message, r"D:\other.xlsx").endswith("废钢人工判定.xlsx")
     assert resolve_manual_path("对齐【永锋】废钢视觉质检实绩和人工检判结果", r"D:\picked.xlsx") == r"D:\picked.xlsx"

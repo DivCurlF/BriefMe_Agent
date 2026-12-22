@@ -90,11 +90,50 @@ def run_report(
     LOGGER.info("输出报表 %s...", out_path)
     write_report(out_path, computed)
     LOGGER.info("完成")
+    path_str = str(out_path)
     return {
-        "output_path": str(out_path),
+        "xlsx_path": path_str,
+        "output_path": path_str,
         "raw_path": str(RAW_PATH),
         "computed_path": str(COMPUTED_PATH),
+        "summary_text": format_accuracy_summary(
+            computed, start_time[:10], end_time[:10], path_str
+        ),
     }
+
+
+# 与 excel_writer 中的 sheet 名保持一致
+_MATERIAL_NAMES = (("1#", "成3#烧结矿"), ("2#", "203#烧结矿"))
+
+
+def format_accuracy_summary(computed: dict, start_day: str, end_day: str, path_str: str) -> str:
+    """给对话用的通俗摘要：先说报表是干什么的，再说结果。"""
+    total = kept = 0
+    lines = []
+    for key, name in _MATERIAL_NAMES:
+        part = computed.get(key) or {}
+        stats = part.get("stats") or {}
+        n_total = int(stats.get("total_manual") or 0)
+        n_kept = int(stats.get("kept") or 0)
+        total += n_total
+        kept += n_kept
+        maes = [float(r["mae"]) for r in part.get("rows") or [] if r.get("mae") is not None]
+        if maes:
+            avg = sum(maes) / len(maes)
+            lines.append(f"- {name}：对比 {n_kept} 次，平均相差 {avg:.2f} 个百分点")
+        else:
+            lines.append(f"- {name}：没有可对比的数据")
+    skipped = total - kept
+    skip_text = f"；另有 {skipped} 次因那段时间视觉系统没有数据，未计入" if skipped else ""
+    return (
+        f"✅ 永锋烧结矿颗粒度准确率报表已生成（{start_day} 至 {end_day}）\n\n"
+        "这份报表检验视觉系统测粒度准不准：把每次人工筛分的结果，"
+        "和视觉系统在此前 4 小时内的测量平均值对比，看各粒度区间的占比相差多少。\n\n"
+        f"人工筛分共 {total} 次，其中 {kept} 次参与对比{skip_text}。\n"
+        + "\n".join(lines)
+        + "\n（相差越小，说明视觉系统越准）\n\n"
+        f"📎 文件：{path_str}"
+    )
 
 
 def main() -> int:

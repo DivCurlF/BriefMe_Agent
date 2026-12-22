@@ -63,31 +63,6 @@ TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "yongfeng_export_and_upload_report",
-            "description": (
-                "【永锋项目】先在本地生成指定日期范围的 xlsx 报表，再自动上传为腾讯文档在线表格，"
-                "并默认移动到腾讯云空间文件夹 JOVGVfapiCoO。"
-                "适用于用户希望直接把本地新报表同步到腾讯文档时使用。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "start_date": {
-                        "type": "string",
-                        "description": "起始日期，格式 YYYY-MM-DD",
-                    },
-                    "end_date": {
-                        "type": "string",
-                        "description": "结束日期，格式 YYYY-MM-DD",
-                    },
-                },
-                "required": ["start_date", "end_date"],
-            },
-        },
-    },
     # =========================================================
     # 废钢检判系统（scrap_ 前缀）- 与打包带项目完全隔离
     # =========================================================
@@ -224,6 +199,35 @@ TOOLS = [
                     "end_date": {
                         "type": "string",
                         "description": "结束日期，格式 YYYY-MM-DD",
+                    },
+                },
+                "required": ["start_date", "end_date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scrap_inlet_outlet",
+            "description": (
+                "【废钢检判项目 · 仅镔鑫】下载赛迪检判明细写入 inlet，再按车牌和日期"
+                "从用友记录表补料型、占比、扣杂，生成废钢检判统计表（inlet/outlet）以及周报.txt。"
+                "outlet 的开始日期、统计日期必须使用本工具的 start_date / end_date"
+                "（用户指令中的日期范围），不要改成实际有车的日期。"
+                "适用：用户说【废钢检判统计表 / 统计表+周报 / 赛迪用友料型表 / inlet outlet / 料型进表出表 / 进表出表】。"
+                "不要用于各料型周报 Excel，也不要用于用友图片下载。"
+                "账号和密码由系统本地凭证库与登录弹窗自动管理，不要在对话中向用户索要账号密码，直接调用即可。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start_date": {
+                        "type": "string",
+                        "description": "起始日期 YYYY-MM-DD",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "结束日期 YYYY-MM-DD",
                     },
                 },
                 "required": ["start_date", "end_date"],
@@ -444,14 +448,8 @@ TOOLS = [
                             "required": ["ranges"],
                         },
                     },
-                    "mat_code_1": {"type": "string", "description": "料号 1，默认 12031001"},
-                    "mat_code_2": {"type": "string", "description": "料号 2，默认 12031002"},
-                    "start_time": {"type": "string", "description": "起始时间，格式 YYYY-MM-DD HH:MM:SS"},
-                    "end_time": {"type": "string", "description": "结束时间，格式 YYYY-MM-DD HH:MM:SS"},
-                    "output": {"type": "string", "description": "输出 xlsx 路径（可选）"},
-                    "verbose": {"type": "boolean", "description": "是否输出更详细日志，默认 false"},
                 },
-                "required": ["analysis_base_url", "visual_1_base_url", "visual_2_base_url", "start_time", "end_time"],
+                "required": ["cycles"],
             },
         },
     },
@@ -464,9 +462,11 @@ TOOLS = [
                 "该报表逻辑与原始脚本一致：按人工筛分样本时间对齐视觉数据，"
                 "对每条样本取 (T-4h, T] 窗口内视觉记录均值，再计算各粒径区间误差和每行 MAE，"
                 "最后导出 Excel 报表。"
-                "适用于用户说【生成指定日期范围的烧结矿颗粒度准确率报表】、"
+                "适用于用户说【生成/生成并上传指定日期范围的烧结矿颗粒度准确率报表】、"
                 "【导出某一段时间的人工筛分 vs 视觉准确率】、"
                 "【做永锋烧结矿准确率统计】等指令。"
+                "若指令包含「并上传」，本工具生成本地 Excel 后由系统界面自动同步到腾讯文档，无需额外上传工具；"
+                "切勿回复没有上传功能或只生成到本地。"
                 "若用户只说【指定区间/最近】但未给出日期，不得复用旧示例日期；"
                 "应使用昨天往前共 7 个完整自然日（含昨天、不含今天）。"
             ),
@@ -671,47 +671,73 @@ TOOLS = [
         },
     },
     # =========================================================
-    # 镔鑫球机图像下载+重命名（bxsteel_ 前缀）
+    # 镔鑫球机图像下载与打包（bxsteel_ 前缀）
     # =========================================================
     {
         "type": "function",
         "function": {
             "name": "bxsteel_download_images",
             "description": (
-                "【镔鑫球机图像下载+重命名】从镔鑫废钢智能检判系统下载指定日期或日期区间的"
-                "球机原图，并按人工判级结果重命名落盘。默认下载昨天的数据。"
-                "需要用户提供镔鑫系统的登录凭证（工号+密码）。"
-                "所有参数（日期、工号、密码、下载目录）都必须从用户的自然语言消息中提取。"
-                "工号和密码是必填的，若用户未提供则必须反问。"
-                "适用场景：用户说"
-                "【下载镔鑫球机图像 / 下载昨天的球机图像 / 镔鑫球机图像下载 / "
-                "球机原图下载 / 下载镔鑫车辆图片】等指令。"
+                "【镔鑫球机图像下载与打包】从镔鑫赛迪废钢系统"
+                "（http://172.31.1.102:8081/fcs-web/#/process/process-home）"
+                "按日、按车下载球机原图并按人工判级命名，每天下完自动按主料型生成实例分割包和边缘分割包。"
+                "支持单日、连续区间（A 到 B）和多个不连续日期（顿号/逗号分隔放进 dates，不补中间天）。"
+                "不传 output_dir 时自动使用界面「文件下载路径」或默认目录，并在其下创建「镔鑫球机原图」子目录存放。"
+                "不要在下载结束时自动打多标签包；登录凭证由系统自动管理，不要向用户索要账号密码。"
+                "适用场景：用户说【下载镔鑫球机原图 / 下载昨天的球机图 / 镔鑫球机图像下载】等指令。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "start_date": {
                         "type": "string",
-                        "description": "起始日期 YYYY-MM-DD。若只下载一天，start_date=end_date。默认为昨天。"
+                        "description": "起始日期 YYYY-MM-DD；单日时与 end_date 相同"
                     },
                     "end_date": {
                         "type": "string",
                         "description": "结束日期 YYYY-MM-DD"
                     },
-                    "username": {
-                        "type": "string",
-                        "description": "镔鑫系统登录工号（必填），从用户消息中提取，如 022499"
-                    },
-                    "password": {
-                        "type": "string",
-                        "description": "镔鑫系统登录密码（必填），从用户消息中提取"
+                    "dates": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "不连续日期列表，例如 [\"2026-12-01\",\"2026-12-03\"]；提供此字段时只下载所列日期",
                     },
                     "output_dir": {
                         "type": "string",
-                        "description": "下载目录路径（可选），用户不指定则使用默认目录"
+                        "description": "可选。本机保存目录绝对路径；留空时使用界面「文件下载路径」或默认目录"
                     },
                 },
-                "required": ["start_date", "end_date", "username", "password"],
+                "required": ["start_date", "end_date"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pack_bxsteel_multilabel",
+            "description": (
+                "【镔鑫筛图后打包】在用户人工删完不合格图片后，扫描保存目录里各日期/各车次剩余的球机原图，"
+                "生成「废钢多标签分类数据集.zip」与按料型分组的实例/边缘分割包（剔除已删废图）。"
+                "默认按天分别打包到各日期的 datasets/；当用户要求日期合并/合并打包（重废1/2/3合并为单项「重废」，其余料型独立成包）时，"
+                "传 merge_dates=true，统一输出到「合并数据集_<首日>至<末日>/」。不要在下载刚结束时自动调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "output_dir": {
+                        "type": "string",
+                        "description": "可选。保存目录，须与下载时同一路径；留空时使用界面「文件下载路径」或默认目录",
+                    },
+                    "dates": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选。只打包这些日期；留空则打包目录下全部日期",
+                    },
+                    "merge_dates": {
+                        "type": "boolean",
+                        "description": "可选，默认 false。设为 true 时将所选/全部日期合并打包，重废1/2/3合并为单项「重废」，其余料型各自独立成 .zip",
+                    },
+                },
             },
         },
     },
@@ -725,7 +751,7 @@ TOOLS = [
             "description": (
                 "【用友检判结果图片下载】从用友智能判级系统下载指定日期或日期区间的"
                 "检判结果原始图片（包括原图、判级识别图、危险物图、夹杂物图、饼图）。"
-                "默认下载昨天的数据。需要用户提供用友系统的登录凭证（账号+密码）。"
+                "默认下载昨天的数据。登录凭证由系统本地凭证库与登录弹窗自动管理，不要在对话中向用户索要账号密码，直接调用即可。"
                 "适用场景：用户说"
                 "【下载用友检判结果图 / 用友图片下载 / 用友检判图 / "
                 "下载用友质检判级图】等指令。"
@@ -741,20 +767,12 @@ TOOLS = [
                         "type": "string",
                         "description": "结束日期 YYYY-MM-DD"
                     },
-                    "username": {
-                        "type": "string",
-                        "description": "用友系统登录账号（必填），从用户消息中提取"
-                    },
-                    "password": {
-                        "type": "string",
-                        "description": "用友系统登录密码（必填），从用户消息中提取"
-                    },
                     "output_dir": {
                         "type": "string",
                         "description": "下载目录路径（可选），用户不指定则使用默认目录"
                     },
                 },
-                "required": ["start_date", "end_date", "username", "password"],
+                "required": ["start_date", "end_date"],
             },
         },
     },

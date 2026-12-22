@@ -7,6 +7,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CACHE_DIR: Path = PROJECT_ROOT / ".cache"
 DEFAULT_DOWNLOAD_DIR: Path = PROJECT_ROOT / "downloads"
+BXSTEEL_SUBDIR_NAME: str = "镔鑫球机原图"
+BXSTEEL_LEGACY_SUBDIR_NAMES: tuple[str, ...] = ("bxsteel",)
 TOKEN_CACHE_FILE: Path = DEFAULT_CACHE_DIR / "bxsteel_token.json"
 
 

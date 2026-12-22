@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict
 
-os.environ.setdefault("TENCENT_DOCS_AUTO_UPLOAD", "1")
+logger = logging.getLogger(__name__)
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -125,14 +126,18 @@ def _maybe_upload_to_tencent_docs(output_path: Path) -> None:
     if os.getenv("TENCENT_DOCS_AUTO_UPLOAD", "0") != "1":
         return
     if not TENCENT_UPLOAD_SCRIPT.exists():
-        raise FileNotFoundError(TENCENT_UPLOAD_SCRIPT)
+        logger.warning("腾讯文档上传脚本不存在，跳过: %s", TENCENT_UPLOAD_SCRIPT)
+        return
     cmd = [
         sys.executable,
         str(TENCENT_UPLOAD_SCRIPT),
         "--xlsx",
         str(output_path),
     ]
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+    except Exception:
+        logger.warning("腾讯文档上传失败，本地报表仍已生成: %s", output_path, exc_info=True)
 
 
 def write_report(output_path: Path, result: Dict[str, Any]) -> None:
@@ -143,7 +148,4 @@ def write_report(output_path: Path, result: Dict[str, Any]) -> None:
     _write_sheet(ws2, "203#烧结矿", result.get("2#", {}).get("rows", []))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
-
-    if os.getenv("TENCENT_DOCS_AUTO_UPLOAD", "1") == "1":
-        cmd = [sys.executable, str(TENCENT_UPLOAD_SCRIPT), "--xlsx", str(output_path)]
-        subprocess.run(cmd, check=True)
+    _maybe_upload_to_tencent_docs(output_path)

@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, Browser, BrowserContext, Page
 import urllib3
 
-from .auth import ensure_logged_in
+from .auth import ensure_logged_in, ensure_record_page_ready
 from .config import YYSettings, STORAGE_STATE_FILE
 from .downloader import DownloadResult, download_truck_images, save_pie_charts
 from .page_actions import (
@@ -71,148 +71,156 @@ def _do_download(
             headless=True,
             args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
         )
-
-        if STORAGE_STATE_FILE.exists():
-            logger.info("从缓存恢复会话: %s", STORAGE_STATE_FILE)
-            context: BrowserContext = browser.new_context(
-                storage_state=str(STORAGE_STATE_FILE)
-            )
-        else:
-            context = browser.new_context()
-
-        page: Page = context.new_page()
-        page.set_default_timeout(30000)
-
-        # ---- 登录 ----
-        ensure_logged_in(
-            context=context,
-            page=page,
-            username=settings.username,
-            password=settings.password,
-            record_url=settings.record_url,
-            base_url=settings.base_url,
-            storage_state_file=STORAGE_STATE_FILE,
-        )
-
-        # ---- 导航：直接进入历史数据页面 ----
-        logger.info("进入历史数据...")
-        page.goto(settings.record_url, wait_until="commit", timeout=30000)
         try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception:
-            pass
-        time.sleep(3)
-        wait_spinner_gone(page, timeout=30)
+            context: BrowserContext | None = None
+            if STORAGE_STATE_FILE.exists():
+                logger.info("从缓存恢复会话: %s", STORAGE_STATE_FILE)
+                try:
+                    context = browser.new_context(
+                        storage_state=str(STORAGE_STATE_FILE)
+                    )
+                except Exception as exc:
+                    logger.warning("用友会话缓存损坏，忽略并重建会话: %s", exc)
+                    context = None
+            if context is None:
+                context = browser.new_context()
 
-        # ---- 筛选 ----
-        apply_date_filter(page, from_date, to_date)
-        time.sleep(2)
-        wait_spinner_gone(page, timeout=30)
+            page: Page = context.new_page()
+            page.set_default_timeout(30000)
 
-        # ---- 等待表格 ----
-        rows = wait_for_table(page)
-        if not rows:
-            browser.close()
-            logger.warning("未找到数据行")
-            return report
+            # ---- 登录 ----
+            ensure_logged_in(
+                context=context,
+                page=page,
+                username=settings.username,
+                password=settings.password,
+                record_url=settings.record_url,
+                base_url=settings.base_url,
+                storage_state_file=STORAGE_STATE_FILE,
+            )
 
-        grad_col = get_grading_col_index(page)
-        seen_plates: set[str] = set()
-        page_num = 1
-        all_rows_count = 0
+            # ---- 导航：确保进入历史数据页面且日期筛选就绪（被踢回登录页则自动重登一次） ----
+            logger.info("进入历史数据...")
+            ensure_record_page_ready(
+                context=context,
+                page=page,
+                username=settings.username,
+                password=settings.password,
+                record_url=settings.record_url,
+                base_url=settings.base_url,
+                storage_state_file=STORAGE_STATE_FILE,
+            )
+            wait_spinner_gone(page, timeout=30)
 
-        while True:
-            logger.info("#" * 50 + f"\n### 第 {page_num} 页")
-            rows = get_table_rows(page)
+            # ---- 筛选 ----
+            apply_date_filter(page, from_date, to_date)
+            time.sleep(2)
+            wait_spinner_gone(page, timeout=30)
+
+            # ---- 等待表格 ----
+            rows = wait_for_table(page)
             if not rows:
-                logger.warning("当前页无数据行，结束翻页")
-                break
+                logger.warning("未找到数据行")
+                return report
 
-            all_rows_count += len(rows)
+            grad_col = get_grading_col_index(page)
+            seen_plates: set[str] = set()
+            page_num = 1
+            all_rows_count = 0
 
-            # 提取当前页所有行的表格数据
-            all_rows_data = get_row_cell_data(page)
+            while True:
+                logger.info("#" * 50 + f"\n### 第 {page_num} 页")
+                rows = get_table_rows(page)
+                if not rows:
+                    logger.warning("当前页无数据行，结束翻页")
+                    break
 
-            page_processed = 0
-            page_skipped = 0
+                all_rows_count += len(rows)
 
-            for idx, row in enumerate(rows):
-                # 料型过滤
-                grade = get_row_grade(row, grad_col)
-                if not is_allowed_grade(grade):
-                    logger.info("[%d] 跳过: 料型=%s", idx + 1, grade or "(空白)")
-                    report.skipped_grade += 1
-                    page_skipped += 1
-                    continue
+                # 提取当前页所有行的表格数据
+                all_rows_data = get_row_cell_data(page)
 
-                # 点击行 → 提取图片 URL（按类别）
-                plate, classified = click_row_and_extract(
-                    page, row, idx, report.processed, 2.0
-                )
+                page_processed = 0
+                page_skipped = 0
 
-                if not classified:
-                    logger.info("无图片")
-                    report.skipped_no_detail += 1
-                    report.processed += 1
-                    page_processed += 1
-                    continue
+                for idx, row in enumerate(rows):
+                    # 料型过滤
+                    grade = get_row_grade(row, grad_col)
+                    if not is_allowed_grade(grade):
+                        logger.info("[%d] 跳过: 料型=%s", idx + 1, grade or "(空白)")
+                        report.skipped_grade += 1
+                        page_skipped += 1
+                        continue
 
-                if plate in seen_plates:
-                    logger.info("%s 已处理过，跳过", plate)
-                    report.processed += 1
-                    page_processed += 1
-                    continue
-                seen_plates.add(plate)
+                    # 点击行 → 提取图片 URL（按类别）
+                    plate, classified = click_row_and_extract(
+                        page, row, idx, report.processed, 2.0
+                    )
 
-                # 收集行数据供后续 Excel 构建
-                row_data = all_rows_data[idx] if idx < len(all_rows_data) else {}
-                vehicle_data.append((plate, row_data, settings.download_dir / plate))
+                    if not classified:
+                        logger.info("无图片")
+                        report.skipped_no_detail += 1
+                        report.processed += 1
+                        page_processed += 1
+                        continue
 
-                # 下载
-                dres: DownloadResult = download_truck_images(
-                    base_url=settings.base_url,
-                    classified_urls=classified,
-                    context=context,
-                    save_dir=settings.download_dir,
-                    skip_existing=skip_existing,
-                    plate=plate,
-                )
-                report.processed += 1
-                report.saved_files += len(dres.saved)
-                report.skipped_existing += dres.skipped
-                report.failed_files += len(dres.failed)
-                page_processed += 1
+                    if plate in seen_plates:
+                        logger.info("%s 已处理过，跳过", plate)
+                        report.processed += 1
+                        page_processed += 1
+                        continue
+                    seen_plates.add(plate)
 
-                total_urls = sum(len(v) for v in classified.values())
-                logger.info("本车: %d/%d | 总计: %d车 %d张",
-                            len(dres.saved), total_urls,
-                            report.processed, report.saved_files)
+                    # 收集行数据供后续 Excel 构建
+                    row_data = all_rows_data[idx] if idx < len(all_rows_data) else {}
+                    vehicle_data.append((plate, row_data, settings.download_dir / plate))
 
-                # 饼图
-                charts = extract_pie_charts(page)
-                if charts:
-                    n_charts = save_pie_charts(
-                        plate=plate,
-                        charts=charts,
+                    # 下载
+                    dres: DownloadResult = download_truck_images(
+                        base_url=settings.base_url,
+                        classified_urls=classified,
+                        context=context,
                         save_dir=settings.download_dir,
                         skip_existing=skip_existing,
+                        plate=plate,
                     )
-                    report.saved_files += n_charts
-                time.sleep(0.5)
+                    report.processed += 1
+                    report.saved_files += len(dres.saved)
+                    report.skipped_existing += dres.skipped
+                    report.failed_files += len(dres.failed)
+                    page_processed += 1
 
-            logger.info("第 %d 页完成: 处理 %d 辆, 跳过 %d 辆",
-                        page_num, page_processed, page_skipped)
+                    total_urls = sum(len(v) for v in classified.values())
+                    logger.info("本车: %d/%d | 总计: %d车 %d张",
+                                len(dres.saved), total_urls,
+                                report.processed, report.saved_files)
 
-            # 翻页
-            logger.info("翻页...")
-            if not go_to_next_page(page):
-                logger.info("已是最后一页")
-                break
-            wait_spinner_gone(page, timeout=30)
-            page_num += 1
+                    # 饼图
+                    charts = extract_pie_charts(page)
+                    if charts:
+                        n_charts = save_pie_charts(
+                            plate=plate,
+                            charts=charts,
+                            save_dir=settings.download_dir,
+                            skip_existing=skip_existing,
+                        )
+                        report.saved_files += n_charts
+                    time.sleep(0.5)
 
-        report.total_trucks = all_rows_count
-        browser.close()
+                logger.info("第 %d 页完成: 处理 %d 辆, 跳过 %d 辆",
+                            page_num, page_processed, page_skipped)
+
+                # 翻页
+                logger.info("翻页...")
+                if not go_to_next_page(page):
+                    logger.info("已是最后一页")
+                    break
+                wait_spinner_gone(page, timeout=30)
+                page_num += 1
+
+            report.total_trucks = all_rows_count
+        finally:
+            browser.close()
 
     # ---- 构建统计 Excel ----
     excel_path = None

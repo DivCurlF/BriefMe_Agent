@@ -19,6 +19,8 @@ from datetime import datetime, timedelta
 
 import httpx
 
+from agent.credentials import YONGFENG_PACKING, CredentialAuthError, credential_store
+from agent.task_control import TaskCancelled, check_cancelled
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -44,15 +46,22 @@ class DailyStats:
 class VisionAPIClient:
     """永锋视觉系统 HTTP 客户端（Cookie 认证）"""
 
-    MAX_RETRIES = 3
+    MAX_RETRIES = 1
     RETRY_DELAY = 2.0
 
     def __init__(self) -> None:
-        self.base_url = settings.vision.base_url.rstrip("/")
+        from dataclasses import replace
+
+        cfg = settings.vision
+        rec = credential_store.get_effective(YONGFENG_PACKING)
+        if rec is not None:
+            cfg = replace(cfg, username=rec.username, password=rec.password)
+        self.cfg = cfg
+        self.base_url = cfg.base_url.rstrip("/")
         self._logged_in = False
-        transport = httpx.HTTPTransport(retries=3)
+        transport = httpx.HTTPTransport(retries=0)
         self._client = httpx.Client(
-            timeout=30.0,
+            timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
             follow_redirects=True,
             transport=transport,
             headers={
@@ -61,9 +70,16 @@ class VisionAPIClient:
                 "Chrome/147.0.0.0 Safari/537.36",
                 "Accept": "application/json, text/plain, */*",
                 "X-Requested-With": "XMLHttpRequest",
-                "Referer": f"{settings.vision.base_url}/",
+                "Referer": f"{self.base_url}/",
             },
         )
+
+    def sync_credentials(self, username: str, password: str) -> None:
+        from dataclasses import replace
+
+        if self.cfg.username != username or self.cfg.password != password:
+            self.cfg = replace(self.cfg, username=username, password=password)
+            self._logged_in = False
 
     # ------------------------------------------------------------------
     #  登录 (GET, Cookie 认证)
@@ -72,14 +88,16 @@ class VisionAPIClient:
         if self._logged_in:
             return
 
-        cfg = settings.vision
+        cfg = self.cfg
 
         # 先访问主页，获取 Istio Envoy 的 sticky session Cookie
         logger.info("获取 session cookie...")
         try:
             self._client.get(f"{self.base_url}/")
-        except Exception:
-            pass
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            raise RuntimeError(
+                f"视觉系统连接失败，请确认永锋 VPN 已连通：{exc}"
+            ) from exc
 
         url = f"{self.base_url}{cfg.login_endpoint}"
         logger.info("正在登录视觉系统: %s", url)
@@ -94,6 +112,11 @@ class VisionAPIClient:
                         "password": cfg.password,
                     },
                 )
+                if getattr(resp, "status_code", 200) in (401, 403):
+                    raise CredentialAuthError(
+                        YONGFENG_PACKING,
+                        f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
+                    )
                 if resp.status_code == 502:
                     raise httpx.HTTPStatusError(
                         "502 Bad Gateway", request=resp.request, response=resp
@@ -102,11 +125,16 @@ class VisionAPIClient:
                 data = resp.json()
 
                 if not data.get("success"):
-                    raise RuntimeError(f"登录失败: {data.get('message')}")
+                    raise CredentialAuthError(
+                        YONGFENG_PACKING,
+                        f"登录失败: {data.get('message')}",
+                    )
 
                 self._logged_in = True
                 logger.info("视觉系统登录成功")
                 return
+            except CredentialAuthError:
+                raise
             except Exception as e:
                 last_err = e
                 logger.warning("登录尝试 %d/%d 失败: %s", attempt, self.MAX_RETRIES, e)
@@ -143,17 +171,44 @@ class VisionAPIClient:
         }
 
         logger.info("查询 %s 的历史记录", date_str)
-        resp = self._client.post(url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if not data.get("success"):
-            logger.warning("API 返回失败: %s", data.get("message"))
-            return []
-
-        records = data.get("data", {}).get("records", [])
-        logger.info("获取到 %s 的 %d 条记录", date_str, len(records))
-        return records
+        for attempt in range(2):
+            check_cancelled()
+            resp = self._client.post(url, json=payload)
+            if getattr(resp, "status_code", 200) in (401, 403):
+                self._logged_in = False
+                if attempt == 0:
+                    logger.warning("打包带会话失效 (HTTP %s)，重登后重试", resp.status_code)
+                    self._ensure_login()
+                    continue
+                raise CredentialAuthError(
+                    YONGFENG_PACKING,
+                    f"打包带查询被拒绝 (HTTP {resp.status_code})，登录凭证已失效",
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("success"):
+                code_str = str(data.get("code") or "").strip()
+                msg = str(data.get("message") or "")
+                if (
+                    code_str in {"401", "403"}
+                    or "未登录" in msg
+                    or ("登录" in msg and "失效" in msg)
+                ):
+                    self._logged_in = False
+                    if attempt == 0:
+                        logger.warning("打包带会话疑似失效，重登后重试: %s", msg)
+                        self._ensure_login()
+                        continue
+                    raise CredentialAuthError(
+                        YONGFENG_PACKING,
+                        f"打包带登录已失效：{msg or f'code={code_str}'}",
+                    )
+                logger.warning("API 返回失败: %s", msg)
+                return []
+            records = data.get("data", {}).get("records", [])
+            logger.info("获取到 %s 的 %d 条记录", date_str, len(records))
+            return records
+        return []
 
     # ------------------------------------------------------------------
     #  统计汇总
@@ -223,6 +278,7 @@ class VisionAPIClient:
         results: List[Optional[DailyStats]] = []
         current = start
         while current <= end:
+            check_cancelled()
             date_str = current.strftime("%Y-%m-%d")
             stats = self.get_daily_stats(date_str)
             results.append(stats)
@@ -294,11 +350,28 @@ class VisionAPIClient:
 
     def _download_file(self, url: str, save_path: Path) -> int:
         """下载单个文件，成功返回1，失败返回0"""
+        check_cancelled()
         try:
-            resp = self._client.get(url, timeout=60.0)
+            resp = self._client.get(
+                url,
+                timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0),
+            )
+            if getattr(resp, "status_code", 200) in (401, 403):
+                raise CredentialAuthError(
+                    YONGFENG_PACKING,
+                    f"打包带图片下载被拒绝 (HTTP {resp.status_code})，登录凭证已失效",
+                )
             resp.raise_for_status()
-            save_path.write_bytes(resp.content)
+            tmp = save_path.with_suffix(save_path.suffix + ".part")
+            try:
+                tmp.write_bytes(resp.content)
+                tmp.replace(save_path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             return 1
+        except (TaskCancelled, CredentialAuthError):
+            raise
         except Exception as e:
             logger.warning("下载失败 %s: %s", url, e)
             return 0

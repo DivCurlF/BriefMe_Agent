@@ -193,6 +193,12 @@ class TencentDocsConfig:
 class YongfengConfig:
     """永锋烧结矿准确率配置。"""
 
+    # 本机系统默认凭据，可由普通账号配置覆盖。
+    DEFAULT_ACCOUNT = _env("YONGFENG_DEFAULT_ACCOUNT")
+    DEFAULT_PASSWORD = _env("YONGFENG_DEFAULT_PASSWORD")
+    DEFAULT_VISUAL_USERNAME = _env("YONGFENG_DEFAULT_VISUAL_USERNAME")
+    DEFAULT_VISUAL_PASSWORD = _env("YONGFENG_DEFAULT_VISUAL_PASSWORD")
+
     analysis_base_url: str = _env(
         "YONGFENG_ANALYSIS_BASE_URL",
         "http://qbee.lg.china-yongfeng.com/",
@@ -202,8 +208,8 @@ class YongfengConfig:
         "http://iron.lg.china-yongfeng.com/",
     )
     login_endpoint: str = "/auth/api/sysmgr/sso/login"
-    account: str = _env("YONGFENG_ACCOUNT")
-    password: str = _env("YONGFENG_PASSWORD")
+    account: str = _env("YONGFENG_ACCOUNT", DEFAULT_ACCOUNT)
+    password: str = _env("YONGFENG_PASSWORD", DEFAULT_PASSWORD)
     visual_1_base_url: str = _env(
         "YONGFENG_VISUAL_1_BASE_URL",
         "http://vision.lg.china-yongfeng.com",
@@ -212,10 +218,11 @@ class YongfengConfig:
         "YONGFENG_VISUAL_2_BASE_URL",
         "http://vision.lg.china-yongfeng.com",
     )
-    visual_username: str = _env("YONGFENG_VISUAL_USERNAME")
-    visual_password: str = _env("YONGFENG_VISUAL_PASSWORD")
+    visual_username: str = _env("YONGFENG_VISUAL_USERNAME", DEFAULT_VISUAL_USERNAME)
+    visual_password: str = _env("YONGFENG_VISUAL_PASSWORD", DEFAULT_VISUAL_PASSWORD)
+    sheet_id: str = _env("YONGFENG_SHEET_ID").strip()
     analysis_token: str = _env("YONGFENG_ANALYSIS_TOKEN")
-    api_code: str = _env("YONGFENG_API_CODE")
+    api_code: str = _env("YONGFENG_API_CODE", "st2")
 
 
 @dataclass

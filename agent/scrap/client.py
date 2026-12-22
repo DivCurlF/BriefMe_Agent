@@ -15,12 +15,12 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
 
 import httpx
 
 from agent.scrap.calculator import aggregate_daily, calc_truck
 from agent.scrap.models import DailyScrapStats, ScrapRecord, TruckStat
+from agent.task_control import TaskCancelled, check_cancelled
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -30,22 +30,45 @@ class ScrapAPIError(RuntimeError):
     """废钢 API 调用失败"""
 
 
+class ScrapAuthError(ScrapAPIError):
+    """废钢系统账号密码错误或已过期"""
+
+
 class ScrapClient:
     """废钢检判 HTTP 客户端 —— 自己管理登录闭环"""
 
-    MAX_RETRIES = 3
+    MAX_RETRIES = 1
     RETRY_DELAY = 1.5
     PAGE_SIZE = 200  # 一次拉 200 条，单日最多几十辆车，绝大多数一页搞定
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        employee_id: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> None:
+        from dataclasses import replace
+
         cfg = settings.scrap
+        if employee_id is not None or password is not None:
+            cfg = replace(
+                cfg,
+                employee_id=(employee_id if employee_id is not None else cfg.employee_id),
+                password=(password if password is not None else cfg.password),
+            )
+        else:
+            from agent.credentials import SAIDI_BINXIN, credential_store
+
+            rec = credential_store.get_effective(SAIDI_BINXIN)
+            if rec is not None:
+                cfg = replace(cfg, employee_id=rec.username, password=rec.password)
         self.base_url = cfg.base_url.rstrip("/")
         self.cfg = cfg
         self._sa_token: Optional[str] = None
 
-        transport = httpx.HTTPTransport(retries=2)
+        # 重试只在业务层显式控制；禁用 transport 隐式重试，避免两层重试相乘。
+        transport = httpx.HTTPTransport(retries=0)
         self._client = httpx.Client(
-            timeout=30.0,
+            timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
             follow_redirects=True,
             transport=transport,
             headers={
@@ -56,6 +79,14 @@ class ScrapClient:
                 "Referer": f"{self.base_url}/fcs-web/",
             },
         )
+
+    def sync_credentials(self, employee_id: str, password: str) -> None:
+        """更新客户端凭证；若变更则清空旧 token 强制重登。"""
+        from dataclasses import replace
+
+        if self.cfg.employee_id != employee_id or self.cfg.password != password:
+            self.cfg = replace(self.cfg, employee_id=employee_id, password=password)
+            self._sa_token = None
 
     def close(self) -> None:
         self._client.close()
@@ -85,24 +116,39 @@ class ScrapClient:
                     },
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
+                if resp.status_code in (401, 403):
+                    raise ScrapAuthError(
+                        f"登录被拒绝 (HTTP {resp.status_code})，请检查工号和密码"
+                    )
                 resp.raise_for_status()
                 body = resp.json()
                 meta = body.get("meta") or {}
                 if not meta.get("success"):
-                    raise ScrapAPIError(
+                    raise ScrapAuthError(
                         f"登录失败: {meta.get('message')} (code={meta.get('code')})"
                     )
 
                 token = self._client.cookies.get("satoken")
                 if not token:
                     data = body.get("data") or {}
-                    token = data.get("tokenValue") or data.get("token")
+                    token_info = (
+                        data.get("tokenInfo")
+                        if isinstance(data.get("tokenInfo"), dict)
+                        else {}
+                    )
+                    token = (
+                        token_info.get("tokenValue")
+                        or data.get("tokenValue")
+                        or data.get("token")
+                    )
                 if not token:
                     raise ScrapAPIError("登录成功但未取到 satoken")
 
                 self._sa_token = token
                 logger.info("废钢系统登录成功 satoken=%s…", token[:8])
                 return
+            except ScrapAuthError:
+                raise
             except Exception as e:
                 last_err = e
                 logger.warning(
@@ -201,6 +247,16 @@ class ScrapClient:
             json=json_body,
             headers=self._auth_headers(),
         )
+        if resp.status_code in (401, 403):
+            if not _retried:
+                logger.warning("检测到 HTTP %d 鉴权失效，重新登录后重试", resp.status_code)
+                self.login()
+                return self._request_authed(
+                    method, url, params=params, json_body=json_body, _retried=True
+                )
+            raise ScrapAuthError(
+                f"请求被拒绝 (HTTP {resp.status_code})，登录凭证已失效，请重新登录"
+            )
         resp.raise_for_status()
         try:
             body = resp.json()
@@ -209,16 +265,22 @@ class ScrapClient:
         meta = body.get("meta") if isinstance(body, dict) else None
         if meta and not meta.get("success"):
             code = meta.get("code")
+            code_str = str(code).strip() if code is not None else ""
             msg = str(meta.get("message") or "")
-            if not _retried and (
-                code in (401, 403)
+            auth_expired = (
+                code_str in {"401", "403"}
                 or "未登录" in msg
-                or "登录" in msg and "失效" in msg
-            ):
-                logger.warning("检测到 token 失效，重新登录后重试: %s", msg)
-                self.login()
-                return self._request_authed(
-                    method, url, params=params, json_body=json_body, _retried=True
+                or ("登录" in msg and "失效" in msg)
+            )
+            if auth_expired:
+                if not _retried:
+                    logger.warning("检测到 token 失效，重新登录后重试: %s", msg)
+                    self.login()
+                    return self._request_authed(
+                        method, url, params=params, json_body=json_body, _retried=True
+                    )
+                raise ScrapAuthError(
+                    f"登录凭证已失效：{msg or f'code={code}'}"
                 )
         return resp
 
@@ -232,8 +294,11 @@ class ScrapClient:
         records = self.query_list_by_date(date_str)
         trucks: List[TruckStat] = []
         for rec in records:
+            check_cancelled()
             try:
                 detail = self.get_detail_by_flow(rec.flow_code) if include_details else {}
+            except (ScrapAuthError, TaskCancelled):
+                raise
             except Exception as e:
                 logger.warning("详情获取失败 %s (%s): %s", rec.car_number, rec.flow_code, e)
                 detail = {}
@@ -257,6 +322,7 @@ class ScrapClient:
         out: List[DailyScrapStats] = []
         cur = start
         while cur <= end:
+            check_cancelled()
             out.append(self.build_daily_stats(cur.strftime("%Y-%m-%d")))
             cur += timedelta(days=1)
         return out

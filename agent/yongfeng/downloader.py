@@ -34,6 +34,8 @@ from agent.yongfeng.scrap_naming import (
     main_share_from_detail,
     resolve_station_code,
 )
+from agent.credentials import YONGFENG_SCRAP, CredentialAuthError
+from agent.task_control import TaskCancelled, check_cancelled
 from agent.yongfeng.scrap_packager import pack_day_datasets
 from agent.yongfeng.scrap_remote_sync import SyncResult, format_sync_report, sync_date_folder
 
@@ -146,6 +148,10 @@ class _ProgressWriter:
         self.state["status"] = "done" if ok else "error"
         self._emit("全部任务结束" if ok else "任务结束（有失败）")
 
+    def cancel(self) -> None:
+        self.state["status"] = "cancelled"
+        self._emit("任务已由用户停止")
+
 
 def _looks_like_image(data: bytes) -> bool:
     if data.startswith(b"\xff\xd8\xff"):
@@ -170,14 +176,20 @@ def _download_image(client: YongfengScrapClient, url: str, dest: Path) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
     for attempt in range(2):
+        check_cancelled()
         try:
             resp = client.session.get(
-                url, headers=client._headers(), timeout=60, verify=False
+                url, headers=client._headers(), timeout=(5.0, 60.0), verify=False
             )
-            if resp.status_code in (401, 403) and attempt == 0:
-                logger.warning("永锋原图鉴权失败，重登后重试")
-                client.login()
-                continue
+            if resp.status_code in (401, 403):
+                if attempt == 0:
+                    logger.warning("永锋原图鉴权失败 (HTTP %s)，重登后重试", resp.status_code)
+                    client.login()
+                    continue
+                raise CredentialAuthError(
+                    YONGFENG_SCRAP,
+                    f"永锋原图下载被拒绝 (HTTP {resp.status_code})，登录凭证已失效",
+                )
             if resp.status_code == 404:
                 raise RuntimeError(f"原图不存在（HTTP 404）: {url}")
             resp.raise_for_status()
@@ -187,8 +199,16 @@ def _download_image(client: YongfengScrapClient, url: str, dest: Path) -> int:
                     f"响应不是图片（{resp.headers.get('Content-Type') or 'unknown'}, "
                     f"{len(payload)} bytes）"
                 )
-            dest.write_bytes(payload)
+            tmp = dest.with_suffix(dest.suffix + ".part")
+            try:
+                tmp.write_bytes(payload)
+                tmp.replace(dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             return len(payload)
+        except (TaskCancelled, CredentialAuthError):
+            raise
         except RuntimeError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -201,6 +221,8 @@ def _download_image(client: YongfengScrapClient, url: str, dest: Path) -> int:
                 logger.warning("永锋原图下载中断，重登后重试: %s", exc)
                 try:
                     client.login()
+                except (TaskCancelled, CredentialAuthError):
+                    raise
                 except Exception:
                     pass
                 continue
@@ -364,6 +386,7 @@ def download_truck_images(
         return result
 
     for idx, url in enumerate(urls, start=1):
+        check_cancelled()
         filename = build_image_filename(
             date_str, station, daily_index, shares, idx
         )
@@ -376,6 +399,8 @@ def download_truck_images(
         try:
             _download_image(client, url, dest)
             result.saved_files.append(dest)
+        except (TaskCancelled, CredentialAuthError):
+            raise
         except Exception as exc:  # noqa: BLE001
             # 404 / 坏链很常见，只记一行警告，不要 exception 堆栈刷屏
             logger.warning("永锋下载失败 %s -> %s", url, exc)
@@ -471,142 +496,154 @@ def iter_download_images(
     skip_remote_sync = False
     skip_remote_reason = ""
 
-    with YongfengScrapClient() as client:
-        for cur in day_list:
-            records = _sorted_records(client.query_list_by_date(cur))
-            day = DayDownloadResult(date=cur, total_trucks=len(records))
-            pack_trucks: list[dict] = []
-            writer.event(
-                f"{cur} 共 {len(records)} 车，开始逐车落盘",
-                current_date=cur,
-                current_truck="",
-            )
-            yield {"type": "day_start", "message": f"{cur} 共 {len(records)} 车", "date": cur}
-
-            for daily_index, rec in enumerate(records, start=1):
-                try:
-                    detail = client.get_detail_by_flow(
-                        rec.flow_code, rec.station_number
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    day.failed_detail.append((rec.flow_code, str(exc)))
-                    day.failed_files += 1
-                    msg = f"{cur} {rec.car_number} 详情失败: {exc}"
-                    writer.event(msg, done=daily_index, total=len(records), failed=day.failed_files)
-                    yield {"type": "progress", "message": msg}
-                    continue
-
-                shares = _folder_shares(detail, rec.raw)
-                urls = extract_origin_image_urls(detail)
-                if not shares and not include_missing_manual:
-                    day.skipped_no_manual += 1
-                    continue
-                if not urls:
-                    day.skipped_no_images += 1
-                    msg = f"{cur} {rec.car_number} 无智能判级原图，跳过"
-                    writer.event(msg, done=daily_index, total=len(records))
-                    yield {"type": "progress", "message": msg}
-                    continue
-
-                result = download_truck_images(
-                    client, rec, detail, cur, output_root, daily_index
-                )
-                day.processed += 1
-                day.saved_files += len(result.saved_files) - result.skipped_existing
-                day.skipped_existing += result.skipped_existing
-                day.failed_files += len(result.failed_files)
-                pack_trucks.append({
-                    "files": result.saved_files,
-                    "shares": result.pack_shares or result.shares,
-                })
-                msg = (
-                    f"{cur} 第{daily_index}/{len(records)}车 {rec.car_number} "
-                    f"→ {result.folder} "
-                    f"新下{len(result.saved_files) - result.skipped_existing} "
-                    f"跳过{result.skipped_existing} 失败{len(result.failed_files)}"
-                )
+    try:
+        with YongfengScrapClient() as client:
+            for cur in day_list:
+                check_cancelled()
+                records = _sorted_records(client.query_list_by_date(cur))
+                day = DayDownloadResult(date=cur, total_trucks=len(records))
+                pack_trucks: list[dict] = []
                 writer.event(
-                    msg,
-                    done=daily_index,
-                    total=len(records),
+                    f"{cur} 共 {len(records)} 车，开始逐车落盘",
                     current_date=cur,
-                    current_truck=rec.car_number,
-                    saved=writer.state.get("saved", 0) + len(result.saved_files) - result.skipped_existing,
-                    skipped=writer.state.get("skipped", 0) + result.skipped_existing,
-                    failed=writer.state.get("failed", 0) + len(result.failed_files),
+                    current_truck="",
                 )
-                yield {"type": "progress", "message": msg}
+                yield {"type": "day_start", "message": f"{cur} 共 {len(records)} 车", "date": cur}
 
-            if skip_remote_sync:
-                sync = SyncResult(
-                    ok=True,
-                    skipped=True,
-                    error=skip_remote_reason or "远程不可达，已跳过",
-                    remote_path="",
-                )
-            else:
-                try:
-                    sync = sync_date_folder(output_root / cur)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("永锋 scp 同步异常，已跳过: %s", exc)
-                    sync = SyncResult(ok=False, skipped=False, error=str(exc))
-                err_l = (sync.error or "").lower()
-                if (
-                    not sync.ok
-                    and not sync.skipped
-                    and any(
-                        token in err_l
-                        for token in (
-                            "timed out",
-                            "timeout",
-                            "connection refused",
-                            "no route to host",
-                            "network is unreachable",
-                            "could not resolve",
+                for daily_index, rec in enumerate(records, start=1):
+                    check_cancelled()
+                    try:
+                        detail = client.get_detail_by_flow(
+                            rec.flow_code, rec.station_number
                         )
+                    except (TaskCancelled, CredentialAuthError):
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        day.failed_detail.append((rec.flow_code, str(exc)))
+                        day.failed_files += 1
+                        msg = f"{cur} {rec.car_number} 详情失败: {exc}"
+                        writer.event(msg, done=daily_index, total=len(records), failed=day.failed_files)
+                        yield {"type": "progress", "message": msg}
+                        continue
+
+                    shares = _folder_shares(detail, rec.raw)
+                    urls = extract_origin_image_urls(detail)
+                    if not shares and not include_missing_manual:
+                        day.skipped_no_manual += 1
+                        continue
+                    if not urls:
+                        day.skipped_no_images += 1
+                        msg = f"{cur} {rec.car_number} 无智能判级原图，跳过"
+                        writer.event(msg, done=daily_index, total=len(records))
+                        yield {"type": "progress", "message": msg}
+                        continue
+
+                    result = download_truck_images(
+                        client, rec, detail, cur, output_root, daily_index
                     )
-                ):
-                    skip_remote_sync = True
-                    skip_remote_reason = f"远程不可达（{sync.error}），后续日期跳过 scp"
-            day.scp_ok = sync.ok
-            day.scp_skipped = sync.skipped
-            day.scp_error = sync.error
-            day.scp_remote_path = sync.remote_path
-            if sync.skipped:
-                if "未配置" in (sync.error or ""):
-                    scp_msg = f"{cur} 未配置远程同步，跳过 scp"
-                elif "远程不可达" in (sync.error or ""):
-                    scp_msg = f"{cur} {sync.error}"
+                    day.processed += 1
+                    day.saved_files += len(result.saved_files) - result.skipped_existing
+                    day.skipped_existing += result.skipped_existing
+                    day.failed_files += len(result.failed_files)
+                    pack_trucks.append({
+                        "files": result.saved_files,
+                        "shares": result.pack_shares or result.shares,
+                    })
+                    msg = (
+                        f"{cur} 第{daily_index}/{len(records)}车 {rec.car_number} "
+                        f"→ {result.folder} "
+                        f"新下{len(result.saved_files) - result.skipped_existing} "
+                        f"跳过{result.skipped_existing} 失败{len(result.failed_files)}"
+                    )
+                    writer.event(
+                        msg,
+                        done=daily_index,
+                        total=len(records),
+                        current_date=cur,
+                        current_truck=rec.car_number,
+                        saved=writer.state.get("saved", 0) + len(result.saved_files) - result.skipped_existing,
+                        skipped=writer.state.get("skipped", 0) + result.skipped_existing,
+                        failed=writer.state.get("failed", 0) + len(result.failed_files),
+                    )
+                    yield {"type": "progress", "message": msg}
+
+                check_cancelled()
+                if skip_remote_sync:
+                    sync = SyncResult(
+                        ok=True,
+                        skipped=True,
+                        error=skip_remote_reason or "远程不可达，已跳过",
+                        remote_path="",
+                    )
                 else:
-                    scp_msg = f"{cur} 没有可同步的车次文件夹，跳过 scp"
-            elif sync.ok:
-                scp_msg = f"{cur} 已原样 scp 到 {sync.remote_path}"
-            else:
-                scp_msg = f"{cur} scp 失败（已跳过，下载继续）: {sync.error}"
-                if skip_remote_sync and skip_remote_reason:
-                    scp_msg = f"{scp_msg}；{skip_remote_reason}"
-            writer.event(scp_msg, current_date=cur)
-            yield {
-                "type": "day_scp",
-                "message": scp_msg,
-                "date": cur,
-                "ok": sync.ok,
-                "skipped": sync.skipped,
-            }
+                    try:
+                        sync = sync_date_folder(output_root / cur)
+                    except TaskCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("永锋 scp 同步异常，已跳过: %s", exc)
+                        sync = SyncResult(ok=False, skipped=False, error=str(exc))
+                    err_l = (sync.error or "").lower()
+                    if (
+                        not sync.ok
+                        and not sync.skipped
+                        and any(
+                            token in err_l
+                            for token in (
+                                "timed out",
+                                "timeout",
+                                "connection refused",
+                                "no route to host",
+                                "network is unreachable",
+                                "could not resolve",
+                            )
+                        )
+                    ):
+                        skip_remote_sync = True
+                        skip_remote_reason = f"远程不可达（{sync.error}），后续日期跳过 scp"
+                day.scp_ok = sync.ok
+                day.scp_skipped = sync.skipped
+                day.scp_error = sync.error
+                day.scp_remote_path = sync.remote_path
+                if sync.skipped:
+                    if "未配置" in (sync.error or ""):
+                        scp_msg = f"{cur} 未配置远程同步，跳过 scp"
+                    elif "远程不可达" in (sync.error or ""):
+                        scp_msg = f"{cur} {sync.error}"
+                    else:
+                        scp_msg = f"{cur} 没有可同步的车次文件夹，跳过 scp"
+                elif sync.ok:
+                    scp_msg = f"{cur} 已原样 scp 到 {sync.remote_path}"
+                else:
+                    scp_msg = f"{cur} scp 失败（已跳过，下载继续）: {sync.error}"
+                    if skip_remote_sync and skip_remote_reason:
+                        scp_msg = f"{scp_msg}；{skip_remote_reason}"
+                writer.event(scp_msg, current_date=cur)
+                yield {
+                    "type": "day_scp",
+                    "message": scp_msg,
+                    "date": cur,
+                    "ok": sync.ok,
+                    "skipped": sync.skipped,
+                }
 
-            zips = pack_day_datasets(output_root / cur, pack_trucks) if pack_trucks else []
-            day.zip_files = [str(p) for p in zips]
-            zip_paths.extend(day.zip_files)
-            if zips:
-                pack_msg = f"{cur} 已打包 {len(zips)} 个数据集： " + "、".join(
-                    Path(p).name for p in zips
-                )
-            else:
-                pack_msg = f"{cur} 无车次可打包，跳过 datasets"
-            writer.event(pack_msg, current_date=cur)
-            yield {"type": "day_packed", "message": pack_msg, "zips": day.zip_files}
+                check_cancelled()
+                zips = pack_day_datasets(output_root / cur, pack_trucks) if pack_trucks else []
+                day.zip_files = [str(p) for p in zips]
+                zip_paths.extend(day.zip_files)
+                if zips:
+                    pack_msg = f"{cur} 已打包 {len(zips)} 个数据集： " + "、".join(
+                        Path(p).name for p in zips
+                    )
+                else:
+                    pack_msg = f"{cur} 无车次可打包，跳过 datasets"
+                writer.event(pack_msg, current_date=cur)
+                yield {"type": "day_packed", "message": pack_msg, "zips": day.zip_files}
 
-            day_results.append(day)
+                day_results.append(day)
+    except TaskCancelled:
+        writer.cancel()
+        raise
 
     summary = {
         "output_dir": str(output_root),

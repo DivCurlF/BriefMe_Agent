@@ -10,11 +10,15 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 os.environ["TENCENT_DOCS_AUTO_UPLOAD"] = "0"
 
+from agent.credentials import CredentialAuthError, YONGFENG_SINTER_VISUAL
 from agent.yongfeng.calculator import compute_accuracy
+from agent.yongfeng.client import HttpConfig, _fetch_visual, _login_visual, fetch_raw_data
 from agent.yongfeng.excel_writer import write_report
 
 
@@ -99,6 +103,90 @@ def test_write_report_smoke():
         write_report(out, result)
         assert out.exists()
         assert out.stat().st_size > 0
+
+
+def test_login_visual_missing_account_raises():
+    cfg = HttpConfig(visual_account="", visual_password="")
+    with pytest.raises(CredentialAuthError) as exc:
+        _login_visual(cfg, 1)
+    assert exc.value.system_id == YONGFENG_SINTER_VISUAL
+
+
+def test_fetch_visual_unauthenticated_raises(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        headers = {"Content-Type": "application/json"}
+        text = '{"code":"401","message":"当前会话未登录","success":false}'
+
+        def json(self):
+            return {"code": "401", "message": "当前会话未登录", "success": False}
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(
+        "agent.yongfeng.client.requests.post",
+        lambda *a, **k: FakeResp(),
+    )
+    with pytest.raises(CredentialAuthError) as exc:
+        _fetch_visual(
+            None,
+            "http://vision.example",
+            "2026-12-04 00:00:00",
+            "2026-12-10 23:59:59",
+            10,
+            1,
+        )
+    assert "未登录" in exc.value.detail
+
+
+def test_fetch_raw_data_reraises_visual_auth(monkeypatch):
+    from agent.yongfeng import client as yf_client
+
+    def boom(_cfg, _idx):
+        raise CredentialAuthError(YONGFENG_SINTER_VISUAL, "登录失败: 用户名不存在")
+
+    monkeypatch.setattr(yf_client, "_login_analysis", lambda _cfg: {"cookie": "", "token": ""})
+    monkeypatch.setattr(yf_client, "_login_visual", boom)
+    monkeypatch.setattr(yf_client, "_fetch_manual", lambda *_a, **_k: [{"time": "x"}])
+    cfg = HttpConfig(visual_account="u", visual_password="p")
+    with pytest.raises(CredentialAuthError) as exc:
+        fetch_raw_data(
+            cfg,
+            "12031001",
+            "12031002",
+            "2026-12-04 00:00:00",
+            "2026-12-10 23:59:59",
+        )
+    assert "用户名不存在" in exc.value.detail
+
+
+def test_write_report_does_not_auto_upload_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("TENCENT_DOCS_AUTO_UPLOAD", raising=False)
+    called = []
+    monkeypatch.setattr(
+        "agent.yongfeng.excel_writer.subprocess.run",
+        lambda *a, **k: called.append((a, k)),
+    )
+    result = compute_accuracy(_sample_raw())
+    out = tmp_path / "accuracy_report_no_upload.xlsx"
+    write_report(out, result)
+    assert out.exists() and out.stat().st_size > 0
+    assert not called
+
+
+def test_write_report_tencent_failure_still_saves(tmp_path, monkeypatch):
+    monkeypatch.setenv("TENCENT_DOCS_AUTO_UPLOAD", "1")
+
+    def boom(*_a, **_k):
+        raise OSError("upload failed")
+
+    monkeypatch.setattr("agent.yongfeng.excel_writer.subprocess.run", boom)
+    result = compute_accuracy(_sample_raw())
+    out = tmp_path / "accuracy_report.xlsx"
+    write_report(out, result)
+    assert out.exists()
+    assert out.stat().st_size > 0
 
 
 if __name__ == "__main__":

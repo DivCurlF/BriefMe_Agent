@@ -8,11 +8,16 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import requests
 from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.image_download_route import is_yongfeng_dataset_upload
+from agent.yongfeng import scrap_uploader as upload
 from agent.yongfeng.scrap_uploader import (
     CLASSIFICATION_ZIP_NAME,
     IMPURITY_ZIP_NAME,
@@ -155,8 +160,7 @@ class _FakeClient(AthenaClient):
 
     def stop_job(self, dataset_id: int, job_id: int) -> None:
         self.calls.append(f"stop:{dataset_id}:{job_id}")
-        # stop 之后再查应视为已结束，避免 _wait_job_not_running 空等
-        self.statuses.clear()
+        # stop 后状态由用例脚本指定，可能已成功，也可能仍在运行。
 
     def get_upload_signature(self, dataset_id: int) -> Dict[str, str]:
         self.calls.append(f"signature:{dataset_id}")
@@ -329,46 +333,156 @@ def test_same_dataset_entry_defers_when_stuck():
     print("same-dataset entry defer OK")
 
 
-def test_retry_round_stops_own_job_then_reuploads():
-    """自己的任务仍在跑：只停永锋管辖入口上的本任务，再重传。"""
-    from agent.yongfeng.scrap_uploader import upload_zips_for_dates
-    from pathlib import Path as P
-    import tempfile
+def _retry_after_stop(root, final_status, monkeypatch):
+    monkeypatch.setattr(upload, "_sleep_cancelable", lambda _: None)
+    datasets = root / "2026-09-01" / "datasets"
+    _mkzip(datasets, CLASSIFICATION_ZIP_NAME)
+    client = _FakeClient()
+    client.wait_job = Mock(side_effect=[TimeoutError(), {"status": 3}])
+    client.get_job_status = Mock(side_effect=[
+        {"status": 2},
+        *([final_status] if isinstance(final_status, Exception) else [{"status": final_status}] * 5),
+    ])
+    result = upload_zips_for_dates(str(root), client=client)
+    assert client.calls.count("stop:42:1001") == 1
+    return result, client, datasets
 
-    class _StuckStillRunningClient(_FakeClient):
-        def __init__(self):
-            # 首轮 wait 超时后：重试轮 get_job_status 仍为 2 → stop → 重传成功
-            super().__init__(dataset_id=42, statuses=[2])
-            self._stuck_used = False
-            self._job_n = 1000
 
-        def wait_job(self, job_id: int) -> Dict[str, Any]:
-            if not self._stuck_used:
-                self._stuck_used = True
-                raise YongfengUploadError(f"导入任务 {job_id} 等待超时")
-            return {"status": 3}
+def test_retry_stop_raced_success_does_not_reupload(tmp_path, monkeypatch):
+    result, client, directory = _retry_after_stop(tmp_path, 3, monkeypatch)
+    assert result["uploaded"] == 1
+    assert client.calls.count("put") == 1
+    assert not upload._load_pending(directory)
+    assert CLASSIFICATION_ZIP_NAME in upload._load_uploaded_names(directory)
 
-        def create_import_job(self, dataset_id: int, key: str) -> int:
-            self._job_n += 1
-            self.calls.append(f"job:{dataset_id}:{key}")
-            return self._job_n
 
-    with tempfile.TemporaryDirectory() as td:
-        root = P(td)
-        _mkzip(root / "2026-09-01" / "datasets", "重废1_实例分割数据集.zip")
-        _mkzip(root / "2026-09-02" / "datasets", "废钢分类数据集.zip")
-        client = _StuckStillRunningClient()
-        result = upload_zips_for_dates(
-            str(root), dates=["2026-09-01", "2026-09-02"], client=client
-        )
-        assert result["uploaded"] == 2
-        assert result["failed"] == 0
-        text = result["summary_text"]
-        assert "【统一重试】" not in text  # 总结已合并为最终态
-        assert "重试导入成功" in text or "导入成功" in text
-        stops = [c for c in client.calls if c.startswith("stop:")]
-        assert stops == ["stop:42:1001"]  # 只停自己的任务
-    print("retry stops own job then reuploads OK")
+@pytest.mark.parametrize("status", [4, 5])
+def test_retry_stop_confirmed_failure_allows_reupload(tmp_path, monkeypatch, status):
+    result, client, directory = _retry_after_stop(tmp_path, status, monkeypatch)
+    assert result["uploaded"] == 1
+    assert client.calls.count("put") == 2
+    assert not upload._load_pending(directory)
+
+
+@pytest.mark.parametrize("status", [2, 1, 99, None, TimeoutError()])
+def test_retry_stop_unconfirmed_preserves_pending(tmp_path, monkeypatch, status):
+    result, client, directory = _retry_after_stop(tmp_path, status, monkeypatch)
+    assert result["failed"] == 1
+    assert client.calls.count("put") == 1
+    assert upload._load_pending(directory)[CLASSIFICATION_ZIP_NAME]["job_id"] == 1001
+
+
+@pytest.mark.parametrize("status", [2, None, 99, 1, TimeoutError(), 4, 5])
+def test_pending_recheck_requires_confirmed_failure(tmp_path, status):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    upload._record_pending(z, "永锋-废钢分类", 77, 42)
+    client = _FakeClient()
+    client.get_job_status = Mock(side_effect=[status if isinstance(status, Exception) else {"status": status}])
+    client.wait_job = Mock(return_value={"status": 3})
+    upload_zips_for_dates(str(tmp_path), client=client)
+    assert client.calls.count("put") == int(status in (4, 5))
+    assert bool(upload._load_pending(directory)) == (status not in (4, 5))
+
+
+@pytest.mark.parametrize("failure", ["timeout", "502", "missing_id"])
+def test_creation_uncertain_no_replay_even_after_restart(tmp_path, failure):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    client = _FakeClient()
+    client.create_import_job = AthenaClient.create_import_job.__get__(client)
+    client._token = "mock"
+    client._session = Mock()
+
+    def create(*args, **kwargs):
+        assert "UNKNOWN" in (directory / upload.PENDING_FILE_NAME).read_text(encoding="utf-8")
+        if failure == "timeout":
+            raise requests.Timeout()
+        response = Mock(status_code=502 if failure == "502" else 200)
+        response.json.return_value = {"code": 0, "data": {}}
+        return response
+
+    client._session.request.side_effect = create
+    result = upload_zips_for_dates(str(tmp_path), client=client)
+    assert result["failed"] == 1 and not result["retry_items"]
+    assert client.calls.count("put") == client._session.request.call_count == 1
+    assert upload._load_pending(directory)[z.name]["job_id"] is None
+    other = _FakeClient()
+    again = upload_zips_for_dates(str(tmp_path), client=other)
+    assert "UNKNOWN" in again["summary_text"] and not other.calls
+
+
+@pytest.mark.parametrize("name", [upload.RECORD_FILE_NAME, upload.PENDING_FILE_NAME])
+@pytest.mark.parametrize("failure", ["denied", "malformed", "decode"])
+def test_unreadable_records_block_upload(tmp_path, name, failure, monkeypatch):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    record = directory / name
+    record.write_bytes(b"broken" if failure != "decode" else b"\\xff")
+    if failure == "denied":
+        read = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == record:
+                raise PermissionError()
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+    client = _FakeClient()
+    with pytest.raises(upload.UploadRecordError):
+        upload_zips_for_dates(str(tmp_path), client=client)
+    assert not client.calls
+
+
+@pytest.mark.parametrize("step", ["placeholder", "job_id", "success"])
+def test_write_errors_never_trigger_resubmission(tmp_path, monkeypatch, step):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    z = _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    if step == "success":
+        (directory / upload.RECORD_FILE_NAME).mkdir()
+        # 仅在写成功记录时模拟失败，首次读取仍为空。
+        monkeypatch.setattr(upload, "_load_uploaded_names", lambda _: set())
+    else:
+        replace = os.replace
+
+        def fail_replace(src, dst):
+            if step == "placeholder" or "UNKNOWN" not in Path(src).read_text(encoding="utf-8"):
+                raise PermissionError()
+            replace(src, dst)
+
+        monkeypatch.setattr(upload.os, "replace", fail_replace)
+    client = _FakeClient(statuses=[3])
+    with pytest.raises(upload.UploadRecordError):
+        upload_zips_for_dates(str(tmp_path), client=client)
+    assert sum(c.startswith("job:") for c in client.calls) == int(step != "placeholder")
+    pending = upload._load_pending(directory)
+    if step == "placeholder":
+        assert not pending
+    else:
+        assert pending[z.name]["job_id"] == (1001 if step == "success" else None)
+
+
+def test_retry_rechecks_records_before_resubmission(tmp_path):
+    directory = tmp_path / "2026-09-01" / "datasets"
+    _mkzip(directory, CLASSIFICATION_ZIP_NAME)
+    plan = plan_day_zips(directory)[0]
+    (directory / upload.PENDING_FILE_NAME).write_text("broken", encoding="utf-8")
+    client = _FakeClient()
+    with pytest.raises(upload.UploadRecordError):
+        upload._retry_deferred([upload.PendingRetry(plan, reason="timeout")], client)
+    assert not client.calls
+
+
+def test_upload_lock_released_on_generator_close(tmp_path):
+    args = dict(output_dir=str(tmp_path), dates=["2026-09-01"], client=_FakeClient())
+    first = upload.iter_upload_zips_for_dates(**args)
+    try:
+        assert next(first)["type"] == "day"
+        with pytest.raises(YongfengUploadError, match="进行中"):
+            upload_zips_for_dates(**args)
+    finally:
+        first.close()
+    assert upload_zips_for_dates(**args)["skipped"] == 1
 
 
 def test_retry_round_rechecks_own_job_and_recovers():
@@ -596,7 +710,7 @@ def main():
     test_upload_one_zip_impurity_uses_fixed_id()
     test_upload_zips_for_dates_aggregates()
     test_same_dataset_entry_defers_when_stuck()
-    test_retry_round_stops_own_job_then_reuploads()
+    # stop 后的状态组合由 pytest 参数化测试覆盖。
     test_retry_round_rechecks_own_job_and_recovers()
     test_first_round_network_error_retries_once()
     test_cross_run_busy_entry_waits_not_interrupts()

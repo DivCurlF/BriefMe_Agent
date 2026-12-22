@@ -63,6 +63,8 @@ EXCLUSION_LOG_PATH = Path(__file__).resolve().parents[2] / "deduction_exclusion_
 
 # 主料型正确的差异值上限（%）：料型一致且 |人工占比-AI占比| < 该值 才算主料正确
 MAIN_TYPE_DIFF_TOLERANCE: float = 11.0
+# 只在判定时吸收换算/归一化的浮点误差，保留展示和汇总用的原值。
+_BOUNDARY_EPS = 1e-9
 
 # 多人检判时，任意两人「一致主料型」占比差超过该值 → 浅紫高亮
 MANUAL_RATE_SPREAD_THRESHOLD: float = 10.0
@@ -277,7 +279,7 @@ def _judge_main_type(
 
     if best_diff is None:
         return False, False, None
-    return True, best_diff < MAIN_TYPE_DIFF_TOLERANCE, best_diff
+    return True, best_diff < MAIN_TYPE_DIFF_TOLERANCE - _BOUNDARY_EPS, best_diff
 
 
 def _judge_deduction_compliance(
@@ -290,11 +292,12 @@ def _judge_deduction_compliance(
         return None
     ratio_ok = (
         weight_ratio is not None
-        and cfg.deduction_ratio_lower <= weight_ratio <= cfg.deduction_ratio_upper
+        and cfg.deduction_ratio_lower - _BOUNDARY_EPS <= weight_ratio
+        <= cfg.deduction_ratio_upper + _BOUNDARY_EPS
     )
     err_ok = (
         weight_diff_ton is not None
-        and abs(weight_diff_ton) < cfg.deduction_error_tolerance_ton
+        and abs(weight_diff_ton) < cfg.deduction_error_tolerance_ton - _BOUNDARY_EPS
     )
     return ratio_ok or err_ok
 

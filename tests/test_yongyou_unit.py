@@ -35,6 +35,63 @@ from agent.yongyou.excel_builder import (
 # =====================================================================
 # config
 # =====================================================================
+@pytest.mark.parametrize("days,missing", [
+    (["hit", None], ["2026-12-02"]),
+    ([None, "hit"], ["2026-12-01"]),
+    ([None, None], ["2026-12-01", "2026-12-02"]),
+    ([[], []], []),
+    ([[], None], ["2026-12-02"]),
+])
+def test_grade_diagnostics_and_chat_summary(days, missing, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock, Mock
+    from agent.yongyou import auth, config, grade_lookup as lookup, page_actions
+    from agent import core
+    from agent.scrap import client, inlet_outlet, weekly_txt
+
+    start, end = "2026-12-01", "2026-12-02"
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", MagicMock())
+    monkeypatch.setattr(config, "STORAGE_STATE_FILE", tmp_path / "no-cache")
+    monkeypatch.setattr(auth, "ensure_logged_in", Mock())
+    monkeypatch.setattr(auth, "ensure_record_page_ready", Mock())
+    monkeypatch.setattr(auth, "_is_login_page", lambda page: False)
+    monkeypatch.setattr(page_actions, "wait_spinner_gone", Mock())
+    monkeypatch.setattr(page_actions, "_dismiss_spinner", Mock())
+
+    def collect(page, day):
+        value = days[int(day[-1]) - 1]
+        return [lookup.YongyouHit("A", day, "重废", 80, 100, 100)] if value == "hit" else value
+
+    monkeypatch.setattr(lookup, "_collect_one_day", collect)
+    failed = []
+    if len(missing) == 2:
+        with pytest.raises(RuntimeError, match="记录表没有加载"):
+            lookup.collect_grade_hits("u", "p", start, end, failed_days=failed)
+    else:
+        hits = lookup.collect_grade_hits("u", "p", start, end, failed_days=failed)
+        assert isinstance(hits, list) and len(hits) == days.count("hit")
+        assert hits == lookup.collect_grade_hits("u", "p", start, end)
+    assert failed == missing
+
+    # 从入口验证诊断最终出现在聊天摘要中，不生成实际文件。
+    monkeypatch.setattr(core.credential_store, "get_effective", lambda _: None)
+    source = inlet_outlet.SourceTruck(start, "A", man_type="重废", man_kg=100)
+    fake = Mock()
+    fake.build_range_stats.return_value = [Mock(trucks=[source])]
+    monkeypatch.setattr(client, "ScrapClient", Mock(return_value=fake))
+    monkeypatch.setattr(inlet_outlet, "source_from_truck", lambda truck: truck)
+    monkeypatch.setattr(inlet_outlet, "write_workbook", lambda built, path: path)
+    monkeypatch.setattr(weekly_txt, "write_weekly_txt", Mock())
+    result = core.SteelCoilAgent._tool_scrap_inlet_outlet(None, start, end, "u", "p", "id", "pw")
+    text = result["summary_text"]
+    if len(missing) == 2:
+        assert "用友查询失败" in text and all(day in text for day in missing)
+    elif missing:
+        assert f"用友取数失败日期：{missing[0]}" in text
+        assert "仅基于成功获取并匹配的车辆计算" in text
+    else:
+        assert "未取到任何车次" in text and "取数失败" not in text
+
+
 def test_create_settings():
     s = create_settings(username="testuser", password="testpass")
     assert s.username == "testuser"
@@ -327,6 +384,453 @@ def test_build_stat_excel():
         assert len(ws.merged_cells.ranges) >= 1
 
         print("build_stat_excel OK")
+
+
+# =====================================================================
+# auth 会话校验与过期重登回归测试
+# =====================================================================
+class _FakeLocator:
+    def __init__(self, count: int):
+        self._count = count
+
+    def count(self) -> int:
+        return self._count
+
+
+class _FakeElement:
+    def __init__(self, visible: bool = True):
+        self._visible = visible
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+
+class _FakePage:
+    def __init__(self, states: list[dict]):
+        self._states = list(states)
+        self._idx = 0
+        self.gotos: list[str] = []
+
+    def _cur(self) -> dict:
+        return self._states[min(self._idx, len(self._states) - 1)]
+
+    def advance(self) -> None:
+        if self._idx < len(self._states) - 1:
+            self._idx += 1
+
+    @property
+    def url(self) -> str:
+        return self._cur().get("url", "")
+
+    def inner_text(self, selector: str) -> str:
+        return self._cur().get("body", "")
+
+    def locator(self, selector: str) -> _FakeLocator:
+        present = selector in self._cur().get("selectors", ())
+        return _FakeLocator(1 if present else 0)
+
+    def query_selector(self, selector: str):
+        if selector in self._cur().get("selectors", ()):
+            return _FakeElement(True)
+        return None
+
+    def query_selector_all(self, selector: str):
+        return []
+
+    def goto(self, url: str, **kwargs) -> None:
+        self.gotos.append(url)
+        self.advance()
+
+    def evaluate(self, script: str):
+        return None
+
+
+class _FakeContext:
+    def __init__(self):
+        self.cleared = 0
+        self.saved_paths: list[str] = []
+
+    def clear_cookies(self) -> None:
+        self.cleared += 1
+
+    def storage_state(self, path: str) -> None:
+        self.saved_paths.append(path)
+        Path(path).write_text("{}", encoding="utf-8")
+
+
+def test_blank_spa_page_is_not_treated_as_authenticated():
+    from agent.yongyou.auth import _is_authenticated_page, _is_login_page
+
+    blank_record = _FakePage([{"url": "http://172.26.46.12:8890/.../#/record", "body": "", "selectors": ()}])
+    assert not _is_login_page(blank_record)
+    assert not _is_authenticated_page(blank_record)
+
+    login_page = _FakePage([{"url": "http://172.26.46.12:8890/.../#/login", "body": "用友废钢智能判级系统\n登录", "selectors": ("#admin_id", "#admin_pass")}])
+    assert _is_login_page(login_page)
+    assert not _is_authenticated_page(login_page)
+
+    ready_record = _FakePage([{"url": "http://172.26.46.12:8890/.../#/record", "body": "历史数据", "selectors": ("#fromDate",)}])
+    assert not _is_login_page(ready_record)
+    assert _is_authenticated_page(ready_record)
+
+
+def test_ensure_logged_in_relogins_when_cached_session_redirects_after_blank(tmp_path, monkeypatch):
+    from agent.yongyou import auth
+
+    storage_file = tmp_path / "yongyou_storage.json"
+    storage_file.write_text('{"stale": true}', encoding="utf-8")
+
+    # 1. 初次 goto(#/record) 先空白，随后 SPA 跳到 #/login；
+    # 2. 清理缓存后已在登录页渲染 #admin_id/#admin_pass，直接填表提交并进入已登录页。
+    states = [
+        {"url": "about:blank", "body": "", "selectors": ()},
+        {"url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/record", "body": "", "selectors": ()},
+        {"url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/login", "body": "用友废钢智能判级系统\n登录", "selectors": ("#admin_id", "#admin_pass")},
+        {"url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/home", "body": "今日作业 进场车次", "selectors": ()},
+    ]
+    page = _FakePage(states)
+    ctx = _FakeContext()
+
+    original_wait = auth._wait_auth_state
+
+    def fake_wait(p, timeout=25.0):
+        # 第一次仍是空白页 -> 推进一帧模拟 SPA 跳转到 #/login
+        assert not auth._is_authenticated_page(p)
+        p.advance()
+        return original_wait(p, timeout=0.1)
+
+    filled = []
+
+    def fake_fill(p, u, pw):
+        filled.append((u, pw))
+        p.advance()  # 模拟登录提交后跳转至业务页
+        return True
+
+    monkeypatch.setattr(auth, "_wait_auth_state", fake_wait)
+    monkeypatch.setattr(auth, "_try_fill_login_form", fake_fill)
+    monkeypatch.setattr(auth.time, "sleep", lambda _s: None)
+
+    auth.ensure_logged_in(
+        context=ctx,
+        page=page,
+        username="u1",
+        password="p1",
+        record_url="http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/record",
+        base_url="http://172.26.46.12:8890",
+        storage_state_file=storage_file,
+    )
+    assert filled == [("u1", "p1")]
+    assert ctx.cleared >= 1
+    assert len(ctx.saved_paths) == 1
+
+
+def test_ensure_record_page_ready_recovers_from_login_kick(tmp_path, monkeypatch):
+    from agent.yongyou import auth
+
+    storage_file = tmp_path / "yongyou_storage.json"
+    storage_file.write_text('{"stale": true}', encoding="utf-8")
+
+    # 首次进入记录页被踢回 #/login；重登后再次进入记录页 #fromDate 就绪
+    states = [
+        {"url": "http://172.26.46.12:8890/.../#/home", "body": "今日作业", "selectors": ()},
+        {"url": "http://172.26.46.12:8890/.../#/login", "body": "登录", "selectors": ("#admin_id", "#admin_pass")},
+        {"url": "http://172.26.46.12:8890/.../#/record", "body": "历史数据", "selectors": ("#fromDate",)},
+    ]
+    page = _FakePage(states)
+    ctx = _FakeContext()
+    relogins = []
+
+    def fake_relogin(**kwargs):
+        relogins.append(kwargs.get("force_fresh_login"))
+
+    monkeypatch.setattr(auth, "ensure_logged_in", fake_relogin)
+    monkeypatch.setattr(auth.time, "sleep", lambda _s: None)
+
+    auth.ensure_record_page_ready(
+        context=ctx,
+        page=page,
+        username="u1",
+        password="p1",
+        record_url="http://172.26.46.12:8890/.../#/record",
+        base_url="http://172.26.46.12:8890",
+        storage_state_file=storage_file,
+        timeout=0.1,
+    )
+    assert relogins == [True]
+    assert not storage_file.exists()
+
+
+def test_ensure_logged_in_recovers_from_stuck_cached_record_page(tmp_path, monkeypatch):
+    """缓存会话直达 #/record 卡住后，切登录页必须经 about:blank 重置且使用 commit 而非 domcontentloaded。"""
+    from agent.yongyou import auth
+
+    storage_file = tmp_path / "yongyou_storage.json"
+    storage_file.write_text('{"stale": true}', encoding="utf-8")
+
+    goto_calls: list[tuple[str, str]] = []
+
+    class _TrackingPage(_FakePage):
+        def goto(self, url: str, **kwargs) -> None:
+            goto_calls.append((url, kwargs.get("wait_until", "")))
+            if url == "about:blank":
+                return
+            super().goto(url, **kwargs)
+
+    states = [
+        {"url": "about:blank", "body": "", "selectors": ()},
+        # 第一次 goto(#/record) 停在空白页，不跳转 login
+        {"url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/record", "body": "", "selectors": ()},
+        # 经 about:blank 重置后再 goto(#/login) 成功渲染登录表单
+        {
+            "url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/login",
+            "body": "登录",
+            "selectors": ("#admin_id", "#admin_pass"),
+        },
+        {
+            "url": "http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/home",
+            "body": "今日作业 进场车次",
+            "selectors": (),
+        },
+    ]
+    page = _TrackingPage(states)
+    ctx = _FakeContext()
+
+    monkeypatch.setattr(auth, "_wait_auth_state", lambda _p, timeout=25.0: "unknown")
+    monkeypatch.setattr(auth, "_try_fill_login_form", lambda p, _u, _pw: (p.advance(), True)[1])
+    monkeypatch.setattr(auth.time, "sleep", lambda _s: None)
+
+    auth.ensure_logged_in(
+        context=ctx,
+        page=page,
+        username="u1",
+        password="p1",
+        record_url="http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/record",
+        base_url="http://172.26.46.12:8890",
+        storage_state_file=storage_file,
+    )
+
+    assert ("about:blank", "commit") in goto_calls
+    login_gotos = [(u, wu) for u, wu in goto_calls if "#/login" in u]
+    assert login_gotos == [
+        ("http://172.26.46.12:8890/imp-ib-iv-igs-fe/ibd/igs/scheme/#/login", "commit")
+    ]
+    assert len(ctx.saved_paths) == 1
+
+
+def test_match_record_list_response_checks_both_dates_and_page_index():
+    from types import SimpleNamespace
+    from agent.yongyou.page_actions import _match_record_list_response
+
+    def _resp(url: str, payload: str):
+        return SimpleNamespace(url=url, request=SimpleNamespace(post_data=payload))
+
+    # 仅改完 fromDate、toDate 还是前一天时，绝不能误匹配为 12-16 全天查询
+    half_updated = _resp(
+        "http://172.26.46.12:8890/imp-ib-iv-igs-server/ibd/igs/record/listPage",
+        '{"pageIndex":0,"fromDate":"2026-12-16 00:00:00","toDate":"2026-12-15 23:59:59"}',
+    )
+    assert not _match_record_list_response(
+        half_updated, from_date="2026-12-16", to_date="2026-12-16", page_index=0
+    )
+
+    exact = _resp(
+        "http://172.26.46.12:8890/imp-ib-iv-igs-server/ibd/igs/record/listPage",
+        '{"pageIndex":1,"fromDate":"2026-12-15 00:00:00","toDate":"2026-12-15 23:59:59"}',
+    )
+    assert _match_record_list_response(
+        exact, from_date="2026-12-15", to_date="2026-12-15", page_index=1
+    )
+    assert not _match_record_list_response(
+        exact, from_date="2026-12-15", to_date="2026-12-15", page_index=0
+    )
+
+
+def test_go_to_next_page_ignores_last_page_button_and_waits_for_refresh(monkeypatch):
+    from agent.yongyou import page_actions
+
+    class _FakeBtn:
+        def __init__(self, attrs: dict, on_click=None):
+            self._attrs = attrs
+            self._on_click = on_click
+            self.clicks = 0
+
+        def get_attribute(self, name: str):
+            return self._attrs.get(name)
+
+        def query_selector(self, _sel: str):
+            return None
+
+        def click(self, **_kwargs):
+            self.clicks += 1
+            if self._on_click:
+                self._on_click()
+
+    state = {"step": 0}
+    last_btn = _FakeBtn({"class": "wui-pagination-last iconBtn", "title": "跳至尾页"})
+    next_btn = _FakeBtn(
+        {"class": "wui-pagination-next iconBtn", "title": "下一页"},
+        on_click=lambda: state.__setitem__("step", 1),
+    )
+
+    class _FakePaginationPage:
+        def query_selector(self, sel: str):
+            if "last" in sel:
+                return last_btn
+            if "wui-pagination-next" in sel or "下一页" in sel:
+                return next_btn
+            return None
+
+        def query_selector_all(self, _sel: str):
+            return []
+
+    page = _FakePaginationPage()
+    # 模拟点击下一页后：第 1 次轮询仍停在旧页，第 2 次轮询才渲染出第 2 页
+    pag_snapshots = [
+        {"present": True, "current_page": 1, "total_pages": 3, "total_count": 22, "has_next": True},
+        {"present": True, "current_page": 1, "total_pages": 3, "total_count": 22, "has_next": True},
+        {"present": True, "current_page": 2, "total_pages": 3, "total_count": 22, "has_next": True},
+    ]
+    row_snapshots = [
+        [
+            {
+                "carNumber": "苏GW2972",
+                "ibGradingDef": "精炉料3:100%",
+                "materialTypeMax": "86%",
+                "ibOnRmimp": "242",
+                "afRmimp": "270",
+            }
+        ],
+        [
+            {
+                "carNumber": "苏GW2972",
+                "ibGradingDef": "精炉料3:100%",
+                "materialTypeMax": "86%",
+                "ibOnRmimp": "242",
+                "afRmimp": "270",
+            }
+        ],
+        [
+            {
+                "carNumber": "苏GW9975",
+                "ibGradingDef": "精炉料1:100%",
+                "materialTypeMax": "100%",
+                "ibOnRmimp": "147",
+                "afRmimp": "400",
+            }
+        ],
+    ]
+    poll_idx = {"pag": 0, "row": 0}
+
+    def fake_pag(_p):
+        idx = min(poll_idx["pag"], len(pag_snapshots) - 1)
+        if state["step"] >= 1:
+            poll_idx["pag"] += 1
+        return pag_snapshots[idx]
+
+    def fake_rows(_p):
+        idx = min(poll_idx["row"], len(row_snapshots) - 1)
+        if state["step"] >= 1:
+            poll_idx["row"] += 1
+        return row_snapshots[idx]
+
+    monkeypatch.setattr(page_actions, "get_pagination_info", fake_pag)
+    monkeypatch.setattr(page_actions, "get_row_cell_data", fake_rows)
+    monkeypatch.setattr(page_actions, "get_table_rows", lambda _p: [object()])
+    monkeypatch.setattr(page_actions, "wait_spinner_gone", lambda _p, timeout=15.0: None)
+    monkeypatch.setattr(page_actions.time, "sleep", lambda _s: None)
+
+    assert page_actions.go_to_next_page(page, timeout=2.0) is True
+    assert next_btn.clicks == 1
+    assert last_btn.clicks == 0
+
+
+def test_collect_one_day_retries_incomplete_pagination_and_transient_empty_page(monkeypatch):
+    from agent.yongyou import grade_lookup as lookup, page_actions
+
+    p1_rows = [
+        {
+            "carNumber": f"苏P1_{i}",
+            "ibGradingDef": "精炉料3:100%",
+            "materialTypeMax": "86%",
+            "ibOnRmimp": "242",
+            "afRmimp": str(200 + i),
+        }
+        for i in range(10)
+    ]
+    p2_rows = [
+        {
+            "carNumber": "苏GW9975",
+            "ibGradingDef": "精炉料1:100%",
+            "materialTypeMax": "100%",
+            "ibOnRmimp": "147",
+            "afRmimp": "400",
+        },
+        {
+            "carNumber": "苏GA6208",
+            "ibGradingDef": "精炉料1:100%",
+            "materialTypeMax": "78%",
+            "ibOnRmimp": "135",
+            "afRmimp": "100",
+        },
+    ]
+
+    sim = {"attempt": 0, "page": 1, "p2_empty_once": True}
+
+    def fake_apply(_p, _from, _to, **_kwargs):
+        sim["attempt"] += 1
+        sim["page"] = 1
+        return {
+            "total_elements": 12,
+            "total_pages": 2,
+            "page_index": 0,
+            "count": 10,
+            "plates": [r["carNumber"] for r in p1_rows],
+        }
+
+    def fake_rows(_p):
+        if sim["page"] == 2 and sim["p2_empty_once"]:
+            sim["p2_empty_once"] = False
+            return []  # 翻页重绘瞬间短暂为空，不能直接 break 丢掉第 2 页
+        return [object()]
+
+    def fake_cell_data(_p):
+        return p1_rows if sim["page"] == 1 else p2_rows
+
+    def fake_pag(_p):
+        return {
+            "present": True,
+            "current_page": sim["page"],
+            "total_pages": 2,
+            "total_count": 12,
+            "has_next": sim["page"] < 2,
+        }
+
+    def fake_next(_p, **_kwargs):
+        # 第 1 次尝试模拟翻页失败（只拿到 10/12 条），应触发当天自动重试
+        if sim["attempt"] == 1:
+            return False
+        if sim["page"] < 2:
+            sim["page"] += 1
+            return True
+        return False
+
+    monkeypatch.setattr(page_actions, "apply_date_filter", fake_apply)
+    monkeypatch.setattr(page_actions, "wait_spinner_gone", lambda _p, timeout=20: None)
+    monkeypatch.setattr(page_actions, "wait_for_table", lambda _p, timeout=15: [object()])
+    monkeypatch.setattr(page_actions, "query_result_state", lambda _p: "rows")
+    monkeypatch.setattr(page_actions, "get_table_rows", fake_rows)
+    monkeypatch.setattr(page_actions, "get_row_cell_data", fake_cell_data)
+    monkeypatch.setattr(page_actions, "get_pagination_info", fake_pag)
+    monkeypatch.setattr(page_actions, "go_to_next_page", fake_next)
+    monkeypatch.setattr(lookup.time, "sleep", lambda _s: None)
+
+    hits = lookup._collect_one_day(object(), "2026-12-15")
+    assert sim["attempt"] == 2
+    assert hits is not None
+    assert len(hits) == 12
+    plates = {h.plate for h in hits}
+    assert "苏GW9975" in plates
+    assert "苏GA6208" in plates
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.datetime import from_excel
 
+from agent.credentials import CredentialAuthError
+from agent.task_control import TaskCancelled, check_cancelled
 from agent.yongfeng.scrap_client import YongfengScrapClient
 
 logger = logging.getLogger(__name__)
@@ -217,16 +219,23 @@ def normalize_plate(value: object) -> str:
 
 
 def is_yongfeng_manual_align(message: str) -> bool:
-    """永锋废钢「视觉质检实绩 vs 人工检判表」对齐指令，不抢原图下载和烧结矿。"""
+    """永锋废钢「人工检判表 vs 视觉质检实绩」扣杂准确率核对指令，不抢原图下载和烧结矿。"""
+    from agent.image_download_route import is_help_or_capability_query
+
     text = message or ""
+    if is_help_or_capability_query(text):
+        return False
     if "盛隆" in text or "镔鑫" in text:
         return False
     if "永锋" not in text:
         return False
     if any(k in text for k in ("检判原图", "智能判级照片", "多标签", "烧结", "颗粒度", "打包带")):
         return False
-    mentions_manual = any(k in text for k in ("人工检判", "人工判定", "质检实绩", "扣重扣杂"))
-    mentions_align = any(k in text for k in ("对齐", "对照", "筛选"))
+    mentions_manual = any(
+        k in text
+        for k in ("人工检判", "人工判定", "人工表", "质检实绩", "扣重扣杂", "扣杂准确率")
+    )
+    mentions_align = any(k in text for k in ("对齐", "对照", "筛选", "核对", "比对"))
     return mentions_manual and mentions_align
 
 
@@ -937,32 +946,51 @@ def _summarize(
 def format_align_summary(result: dict) -> str:
     """给对话用的短摘要。数字全部来自本次对齐结果。"""
     summary = result.get("summary") or {}
-    return (
-        f"已生成永锋废钢扣杂准确率表（{summary.get('date_start', '')} 至 {summary.get('date_end', '')}）\n"
-        f"扣杂准确率 {summary.get('deduct_rate_text', '—')}："
-        f"合格 {summary.get('deduct_ok', 0)} / 可评估 {summary.get('deduct_evaluable', 0)}，"
-        f"不合格 {summary.get('deduct_bad', 0)}（|视觉总计−人工扣除|≤150kg 为合格）\n"
-        f"人工记录 {summary.get('manual_rows', 0)} 行，"
-        f"已对齐 {summary.get('aligned', 0)} 行，"
-        f"未检判 {summary.get('unjudged', 0)} 行\n"
-        f"其中：该日无质检完成记录 {summary.get('no_visual_day', 0)}，"
-        f"车号为空 {summary.get('empty_plate', 0)}，"
-        f"视觉无此车牌 {summary.get('no_plate', 0)}，"
-        f"有过磅但质检未完成 {summary.get('incomplete', 0)}，"
-        f"扣重为0且无检判明细 {summary.get('no_detail', 0)}，"
-        f"同车牌车次已配给其他行 {summary.get('extra_manual', 0)}\n"
-        f"视觉车次里因扣重为0、没有明细而排除 {summary.get('shell_trips', 0)} 趟\n"
-        f"这些日期里视觉质检完成 {summary.get('visual_checked', 0)} 车，"
-        f"其中人工表没有的 {summary.get('visual_only', 0)} 车（见「视觉有人工无」）\n"
-        f"文件：{result.get('xlsx_path', '')}"
+    lines = [
+        f"✅ 永锋废钢扣杂准确率表已生成（{summary.get('date_start', '')} 至 {summary.get('date_end', '')}）",
+        "",
+        "做法：按「同一天 + 同一车牌」把人工检判表里的车和视觉系统的车一一对上，"
+        "比较两边扣的杂质重量，相差不超过 150 kg 算扣得准。",
+        "",
+        f"扣杂准确率：{summary.get('deduct_rate_text', '—')}"
+        f"（比对 {summary.get('deduct_evaluable', 0)} 车，"
+        f"扣得准 {summary.get('deduct_ok', 0)} 车，相差超过 150 kg 的 {summary.get('deduct_bad', 0)} 车）",
+        f"- 人工表共 {summary.get('manual_rows', 0)} 车，"
+        f"找到对应车次 {summary.get('aligned', 0)} 车，"
+        f"没找到 {summary.get('unjudged', 0)} 车",
+    ]
+    reasons = (
+        ("no_visual_day", "当天视觉系统没有任何已完成的检判"),
+        ("empty_plate", "人工表里车牌号为空"),
+        ("no_plate", "视觉系统里没有这个车牌"),
+        ("incomplete", "车已过磅，但视觉检判还没完成"),
+        ("no_detail", "视觉系统扣重为 0 且没有检判明细"),
+        ("extra_manual", "同一车牌人工记录比视觉车次多，多出的没有可配对车次"),
     )
+    for key, label in reasons:
+        count = int(summary.get(key) or 0)
+        if count:
+            lines.append(f"  · {label}：{count} 车")
+    lines.append(
+        f"- 这几天视觉系统共检判完成 {summary.get('visual_checked', 0)} 车，"
+        f"其中 {summary.get('visual_only', 0)} 车人工表里没有（明细见表格「视觉有人工无」页）"
+    )
+    shell = int(summary.get("shell_trips") or 0)
+    if shell:
+        lines.append(f"- 另有 {shell} 车视觉扣重为 0 且没有明细，视为无效记录，未参与比对")
+    lines.extend(["", f"📎 文件：{result.get('xlsx_path', '')}"])
+    return "\n".join(lines)
 
 
 def _query_day(client: YongfengScrapClient, day: str):
+    check_cancelled()
     try:
         return client.query_list_by_date(day)
+    except (CredentialAuthError, TaskCancelled):
+        raise
     except Exception:
         logger.warning("永锋质检实绩 %s 查询失败，重试一次", day, exc_info=True)
+        check_cancelled()
         return client.query_list_by_date(day)
 
 
@@ -970,11 +998,14 @@ def _annotate_retained(client: YongfengScrapClient, trips: list[VisualTrip]) -> 
     """扣重为 0 且没有明细的已完成车次，标记为不参与对齐。"""
     dropped = 0
     for trip in trips:
+        check_cancelled()
         if not trip.checked or not trip.flow_code:
             continue
         try:
             detail = client.get_detail_by_flow(trip.flow_code, trip.raw.get("stationNumber"))
             trip.deduction = parse_deduction(detail)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:
             logger.warning("扣重明细失败 %s %s: %s", trip.plate, trip.flow_code, exc)
             trip.deduction = {"detail_error": str(exc), "detail_source": ""}
@@ -987,6 +1018,7 @@ def _annotate_retained(client: YongfengScrapClient, trips: list[VisualTrip]) -> 
 
 
 def _fill_deduction(client: YongfengScrapClient, item: MatchResult) -> None:
+    check_cancelled()
     trip = item.trip
     if item.status != STATUS_ALIGNED or trip is None or not trip.flow_code:
         return
@@ -996,6 +1028,8 @@ def _fill_deduction(client: YongfengScrapClient, item: MatchResult) -> None:
     try:
         detail = client.get_detail_by_flow(trip.flow_code, trip.raw.get("stationNumber"))
         item.deduction = parse_deduction(detail)
+    except (CredentialAuthError, TaskCancelled):
+        raise
     except Exception as exc:
         logger.warning("扣重明细失败 %s %s: %s", trip.plate, trip.flow_code, exc)
         item.deduction = {"detail_error": str(exc), "detail_source": ""}
@@ -1006,6 +1040,7 @@ def iter_align_manual(
     output: str | None = None,
 ) -> Iterator[dict]:
     """按人工表里的日期逐天拉视觉质检实绩，并持续吐出进度。"""
+    check_cancelled()
     source = str(Path(manual_file))
     manuals = load_manual_rows(source)
     by_date: dict[str, list[ManualRow]] = defaultdict(list)
@@ -1021,8 +1056,10 @@ def iter_align_manual(
     visual_checked = 0
     shell_trips = 0
     with YongfengScrapClient() as client:
+        check_cancelled()
         client.login()
         for index, day in enumerate(dates, start=1):
+            check_cancelled()
             records = _query_day(client, day)
             trips = [trip_from_raw(day, record.raw) for record in records]
             day_shells = _annotate_retained(client, trips)
@@ -1048,6 +1085,7 @@ def iter_align_manual(
                     f"有效检判 {day_kept} 车，扣重为0已排除 {day_shells} 车，对齐 {hit} 行"
                 ),
             }
+    check_cancelled()
     aligned.sort(key=lambda item: item.manual.row_no)
     summary = _summarize(aligned, visual_checked, len(visual_only), shell_trips, source)
     path = _output_path(manuals, output)

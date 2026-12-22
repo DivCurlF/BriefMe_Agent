@@ -9,9 +9,12 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agent.shenglong.calculator import (
+    _judge_heavy_normalized_truck,
     aggregate_daily,
     aggregate_period,
     aggregate_period_heavy_normalized,
@@ -1482,6 +1485,34 @@ def _one_operator_detail(manual_items, ai_items, deduct_ton=0.12, ai_kg=140.0):
             "totalDeductWeight": ai_kg,
         },
     }
+
+
+@pytest.mark.parametrize("manual,ai,expected", [
+    (.66, .55, False), (.67, .56, False), (.55, .66, False),
+    (.66, .550001, True), (.66, .549999, False),
+])
+def test_strict_main_boundary_including_heavy_normalization(manual, ai, expected):
+    detail = _one_operator_detail(
+        [(1, manual), (2, 1 - manual)], [(1, ai), (2, 1 - ai)]
+    )
+    truck = calc_truck("2026-08-20", "test", 1, "flow", detail, settings.shenglong)
+    assert truck.main_same is expected
+    assert truck.diff_rate == pytest.approx(abs(manual - ai) * 100)
+    assert _judge_heavy_normalized_truck(truck)[1] is expected
+
+
+@pytest.mark.parametrize("manual_kg,ai_kg,expected", [
+    (200, 351, False), (140, 291, False), (351, 200, True),
+    (200, 350.999, True), (200, 351.001, False),
+    (400, 200, True), (400, 600, True), (400, 199.999, False), (400, 600.001, False),
+    (400, 199.99999999, True), (400, 600.00000001, True),
+])
+def test_deduction_boundaries(manual_kg, ai_kg, expected):
+    detail = _one_operator_detail([(1, 1.)], [(1, 1.)], manual_kg / 1000, ai_kg)
+    truck = calc_truck("2026-08-20", "test", 1, "flow", detail, settings.shenglong)
+    if manual_kg == 400:
+        assert truck.weight_diff_ton > 0.151
+    assert truck.deduction_compliant is expected
 
 
 def test_main_diff_under_11_percent_is_correct():

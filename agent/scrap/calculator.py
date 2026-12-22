@@ -127,19 +127,27 @@ class _GroupStats:
     deduct_ratio: Optional[float] = None
 
 
-def _compute_group_stats(group: List[TruckStat]) -> _GroupStats:
-    eligible = [t for t in group if t.is_eligible]
+def _compute_group_stats(
+    group: List[TruckStat],
+    *,
+    include_excluded: bool = False,
+) -> _GroupStats:
+    counted = (
+        [t for t in group if t.manual_main is not None]
+        if include_excluded
+        else [t for t in group if t.is_eligible]
+    )
     n = len(group)
     if n == 0:
         return _GroupStats()
 
-    main_same = sum(1 for t in eligible if t.main_same is True)
+    main_same = sum(1 for t in counted if t.main_same is True)
     ratio_10pct = sum(
-        1 for t in eligible
-        if t.diff_rate is not None and t.diff_rate <= 10.0
+        1 for t in counted
+        if t.main_same is True and t.diff_rate is not None and t.diff_rate <= 10.0
     )
     all_weight_diffs = [
-        t.weight_diff for t in eligible
+        t.weight_diff for t in counted
         if t.weight_diff is not None
     ]
     within_100kg_diffs = [wd for wd in all_weight_diffs if wd <= 100.0]
@@ -148,7 +156,7 @@ def _compute_group_stats(group: List[TruckStat]) -> _GroupStats:
         if all_weight_diffs else None
     )
     weight_100kg = len(within_100kg_diffs)
-    ratios = [t.weight_ratio for t in eligible if t.weight_ratio is not None]
+    ratios = [t.weight_ratio for t in counted if t.weight_ratio is not None]
     avg_ratio = round(sum(ratios) / len(ratios), 2) if ratios else None
 
     return _GroupStats(
@@ -156,7 +164,9 @@ def _compute_group_stats(group: List[TruckStat]) -> _GroupStats:
         main_same_count=main_same,
         main_same_pct=(main_same / n * 100.0) if n > 0 else None,
         ratio_10pct_count=ratio_10pct,
-        ratio_10pct_pct=(ratio_10pct / n * 100.0) if n > 0 else None,
+        ratio_10pct_pct=(
+            ratio_10pct / main_same * 100.0
+        ) if main_same > 0 else None,
         weight_100kg_count=weight_100kg,
         weight_100kg_pct=(weight_100kg / n * 100.0) if n > 0 else None,
         avg_weight_diff_kg=avg_wd_all,
@@ -191,7 +201,13 @@ def calc_weekly_type_stats(
     for t in filtered:
         if t.manual_main is None:
             continue
-        key = (t.manual_main.steel_type or 0, t.manual_main.steel_level or 0)
+        st = t.manual_main.steel_type or 0
+        sl = t.manual_main.steel_level or 0
+        if st == 4:
+            sl = 1
+        elif st == 2:
+            sl = 0
+        key = (st, sl)
         by_type.setdefault(key, []).append(t)
 
     row_map: Dict[tuple, WeeklyTypeRow] = {}
@@ -268,7 +284,7 @@ def calc_weekly_type_stats(
 
     all_with_manual = [t for t in filtered if t.manual_main is not None]
 
-    overall = _compute_group_stats(all_with_manual)
+    overall = _compute_group_stats(all_with_manual, include_excluded=True)
 
     no_exclude_trucks = [
         t for t in all_with_manual

@@ -18,8 +18,8 @@ MINIO_HOST = "172.16.16.101"
 MINIO_API_PORT = 19000
 BUCKET = "scrape-steel"
 PREFIX_BASE = "algo-active"
-ACCESS_KEY = "cisdi_mv_minio"
-SECRET_KEY = "cisdi_mv@minio123"
+ACCESS_KEY = ""
+SECRET_KEY = ""
 
 # 日志文件路径
 LOG_FILE = Path.cwd() / "download_log.txt"

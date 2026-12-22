@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import logging
 import re
@@ -29,9 +30,37 @@ from agent.artifacts import (
     run_from_dict,
     sync_current_run,
 )
+from agent.credentials import (
+    CredentialAuthError,
+    SAIDI_BINXIN,
+    SHENGLONG_SCRAP,
+    YONGFENG_PACKING,
+    YONGFENG_SCRAP,
+    YONGFENG_SINTER_ANALYSIS,
+    YONGFENG_SINTER_VISUAL,
+    YONGFENG_UPLOAD,
+    YONGYOU_BINXIN,
+    credential_store,
+    get_spec,
+)
 from agent.data_fetcher import VisionAPIClient
-from agent.intent_policy import resolve_scrap_download_images
+from agent.intent_policy import (
+    action_guard,
+    requested_yongfeng_sinter_upload,
+    resolve_scrap_download_images,
+)
+from agent.task_control import TaskCancelled, cancellation_scope, check_cancelled
 from agent.llm_client import OpenAICompatClient
+from agent.scrap.client import ScrapAuthError
+from agent.bxsteel.downloader import (
+    download_images_by_date_range as download_binxin_images_by_date_range,
+    resolve_bxsteel_download_dir,
+)
+from agent.bxsteel.packager import (
+    pack_merged_from_disk as pack_binxin_merged_from_disk,
+    pack_multilabel_from_disk as pack_binxin_multilabel_from_disk,
+    resolve_bxsteel_pack_dir,
+)
 from agent.shenglong.downloader import download_images_by_date_range
 from agent.shenglong.packager import pack_multilabel_from_disk
 from agent.yongfeng.downloader import (
@@ -57,12 +86,12 @@ TOOL_ACTIVITY_LABELS = {
     "get_daily_stats": "查询永锋打包带日报",
     "get_date_range_stats": "查询永锋打包带区间数据",
     "download_abnormal_images": "下载异常钢卷图片",
-    "yongfeng_export_and_upload_report": "生成并上传报表",
     "scrap_get_daily_summary": "查询镔鑫废钢日报",
     "scrap_get_range_summary": "查询镔鑫废钢区间数据",
     "scrap_export_report": "导出镔鑫废钢报表",
     "scrap_export_ppt": "生成镔鑫废钢汇报页",
     "scrap_weekly_type_stats": "统计镔鑫各料型周报",
+    "scrap_inlet_outlet": "生成镔鑫废钢检判统计表+周报",
     "shenglong_get_daily_summary": "查询盛隆废钢日报",
     "shenglong_get_range_summary": "查询盛隆废钢区间数据",
     "shenglong_export_report": "导出盛隆废钢报表",
@@ -75,7 +104,33 @@ TOOL_ACTIVITY_LABELS = {
     "upload_yongfeng_datasets": "上传永锋数据集",
     "yongfeng_align_scrap_manual": "对齐永锋人工检判结果",
     "bxsteel_download_images": "下载镔鑫球机图像",
+    "pack_bxsteel_multilabel": "打包镔鑫多标签数据集",
     "yongyou_download_images": "下载用友检判结果图",
+}
+
+TOOL_REQUIRED_CREDENTIALS: Dict[str, List[str]] = {
+    "scrap_get_daily_summary": [SAIDI_BINXIN],
+    "scrap_get_range_summary": [SAIDI_BINXIN],
+    "scrap_export_report": [SAIDI_BINXIN],
+    "scrap_export_ppt": [SAIDI_BINXIN],
+    "scrap_weekly_type_stats": [SAIDI_BINXIN],
+    "scrap_inlet_outlet": [SAIDI_BINXIN, YONGYOU_BINXIN],
+    "bxsteel_download_images": [SAIDI_BINXIN],
+    "yongyou_download_images": [YONGYOU_BINXIN],
+    "shenglong_get_daily_summary": [SHENGLONG_SCRAP],
+    "shenglong_get_range_summary": [SHENGLONG_SCRAP],
+    "shenglong_export_report": [SHENGLONG_SCRAP],
+    "shenglong_export_master_report": [SHENGLONG_SCRAP],
+    "shenglong_export_heavy_master_report": [SHENGLONG_SCRAP],
+    "download_shenglong_images": [SHENGLONG_SCRAP],
+    "download_yongfeng_images": [YONGFENG_SCRAP],
+    "get_daily_stats": [YONGFENG_PACKING],
+    "get_date_range_stats": [YONGFENG_PACKING],
+    "download_abnormal_images": [YONGFENG_PACKING],
+    "upload_yongfeng_datasets": [YONGFENG_UPLOAD],
+    "yongfeng_export_accuracy_report": [YONGFENG_SINTER_ANALYSIS, YONGFENG_SINTER_VISUAL],
+    "yongfeng_export_report": [YONGFENG_SINTER_ANALYSIS, YONGFENG_SINTER_VISUAL],
+    "yongfeng_align_scrap_manual": [YONGFENG_SCRAP],
 }
 
 
@@ -151,8 +206,14 @@ def _parse_save_path(text: str) -> str:
         return ""
     if candidate in {"默认", "default", "空"}:
         return ""
-    path = Path(candidate).expanduser()
-    if candidate.startswith("/") or candidate.startswith("~") or path.drive:
+    # POSIX 绝对路径在 Windows 上也不能被改写成反斜杠；这些路径可能用于
+    # SSH/scp 远端目录，不能直接套用当前系统的 WindowsPath 表示。
+    if candidate.startswith("/"):
+        return Path(candidate).as_posix()
+    if candidate.startswith("~"):
+        return Path(candidate).expanduser().as_posix()
+    path = Path(candidate)
+    if path.drive:
         return str(path)
     if re.match(r"^[A-Za-z]:[\\/]", candidate):
         return candidate
@@ -235,6 +296,9 @@ def _build_system_prompt() -> str:
         "    （scrap_export_ppt 仅镔鑫支持，生成单页趋势图 PowerPoint）\n"
         "  - scrap_weekly_type_stats "
         "（仅镔鑫支持，按主料型分组的周度料型统计报表，含赛迪汇总文本）\n"
+        "  - scrap_inlet_outlet "
+        "（仅镔鑫：赛迪明细写入 inlet，用友补料型三列，再写 outlet 废钢检判统计表，并生成周报.txt。"
+        "登录由系统弹窗和本地凭证库自动处理）\n"
         "【盛隆废钢检判】工具（shenglong_ 前缀）：\n"
         "  - shenglong_get_daily_summary  /  shenglong_get_range_summary  /  shenglong_export_report\n"
         "  - shenglong_export_master_report （多周期主表：所有周期累积到一个 xlsx）\n"
@@ -247,8 +311,12 @@ def _build_system_prompt() -> str:
         "    （盛隆暂不支持 PPT 生成）\n\n"
         "【永锋烧结矿颗粒度准确率】工具（yongfeng_ 前缀报表）：\n"
         "  - yongfeng_export_accuracy_report （指定时间范围内的人工筛分 vs 视觉准确率报表）\n"
-        "    该工具由 GLM function calling 触发；只要用户明确说【生成/导出/统计 永锋烧结矿颗粒度准确率报表】，"
-        "    就应优先选择此工具。不要和下文【永锋检判原图】混淆。\n\n"
+        "    该工具由 GLM function calling 触发；只要用户明确说【生成/生成并上传/导出/统计 永锋烧结矿颗粒度准确率报表】，"
+        "    就应优先选择此工具。不要和下文【永锋检判原图】或【upload_yongfeng_datasets】混淆；"
+        "    腾讯文档自动上传由系统界面在报表生成后按本次原文是否包含「并上传」自动接管执行（不需要 GLM 额外调用上传工具）。"
+        "    当本次原文包含「并上传」时，严禁回复「没有自动上传腾讯文档的动作可用」「本次只下载了报表」「请告知传到哪里」，"
+        "    只需按工具返回的 summary_text 原样汇报报表结果，并说明系统将随即自动同步到腾讯文档；"
+        "    删除「并上传」则只下载本地报表不上传。\n\n"
         "【永锋检判原图下载】工具：\n"
         "  - download_yongfeng_images （从永锋 srape-steel 下载智能判级原图。"
         "文件夹和文件名用废钢主料型，不写占比）\n"
@@ -258,30 +326,33 @@ def _build_system_prompt() -> str:
         "    下载结束自动打「废钢分类数据集」及其副本「废钢杂质数据集」，"
         "以及按主料型的实例分割包和边缘分割包。"
         "不要再调用人工筛图后的多标签打包，永锋没有这一步。\n"
-        "  - yongfeng_align_scrap_manual （永锋废钢：本地人工检判表 × 视觉质检实绩对齐）\n"
-        "    以人工表为底账。同一天、同一车牌，且视觉侧已有质检完成记录的，写入扣重扣杂总计"
-        "和扣杂/厚度扣重的重量、占比、说明。对不上的记「未检判」。"
+        "  - yongfeng_align_scrap_manual （永锋废钢：人工检判表与视觉质检实绩逐车核对，生成扣杂准确率表）\n"
+        "    以人工表为底账，按同一天+同一车牌匹配已完成的视觉质检实绩，写入扣重扣杂总计和扣杂/厚度扣重明细，"
+        "并按 |视觉总计−人工扣除|≤150kg 判定合格、计算扣杂准确率；对不上的记「未检判」。"
         "manual_file 用用户给出的 xlsx 绝对路径；没写路径就传空字符串，系统会用界面上选取的文件。\n\n"
-        "【镔鑫球机图像下载+重命名】工具（bxsteel_ 前缀）：\n"
-        "  - bxsteel_download_images （从镔鑫废钢智能检判系统下载球机原图并重命名，默认下载昨天）\n"
-        "    该工具需要用户提供工号和密码。即使当前消息中未提供凭证，"
-        "也请先调用该工具（用空字符串传入 username/password），"
-        "系统会自动弹出凭证输入提示。不要自行反问用户。\n\n"
+        "【镔鑫球机图像下载】工具（bxsteel_ 前缀）：\n"
+        "  - bxsteel_download_images （从镔鑫赛迪废钢系统按日、按车下载球机原图，并自动生成实例/边缘分割包）\n"
+        "    支持单日、连续区间（A 到 B）和顿号多日；会在用户保存路径下自动创建「镔鑫球机原图」子目录存放。\n"
+        "    登录凭证由系统弹窗自动管理，不要向用户索要账号密码，直接调用即可。\n"
+        "    下载完不要自动打多标签包；等用户筛完图并明确要求打包镔鑫多标签时再调用 pack_bxsteel_multilabel。\n"
+        "  - pack_bxsteel_multilabel （人工筛图后，生成镔鑫多标签数据集并按剩余图片同步重打实例/边缘分割包；支持 merge_dates=true 跨日期合并，重废1/2/3合并为单项「重废」，其余料型独立成包）\n\n"
         "【用友检判结果图片下载】工具（yongyou_ 前缀）：\n"
         "  - yongyou_download_images （从用友智能判级系统下载检判结果图片，默认下载昨天）\n"
-        "    该工具需要用户提供登录账号和密码。即使当前消息中未提供凭证，"
-        "也请先调用该工具（用空字符串传入 username/password），"
-        "系统会自动弹出凭证输入提示。不要自行反问用户。\n\n"
+        "    登录凭证由系统本地凭证库与登录弹窗自动管理，不要向用户反问账号密码，直接调用工具即可。\n\n"
         "判断用户问的是哪个项目，请严格遵守以下【路由铁律】：\n"
-        "例外：用户说【永锋】并且要做【人工检判/人工判定/质检实绩/扣重扣杂】的对齐、对照或筛选\n"
+        "例外：用户说【永锋】并且要做【人工检判/人工判定/人工表/质检实绩/扣重扣杂/扣杂准确率】的核对、比对、对齐、对照或筛选\n"
         "   → 只调用 yongfeng_align_scrap_manual。不要走烧结矿，不要下载检判原图，"
         "不要反问是镔鑫还是盛隆。\n"
         "1. 用户说【打包带 / 钢卷 / 打数 / 应打数 / 已打数 / 正常 / 异常 / 未识别 / 永锋打包带】\n"
         "   → 必须走【打包带钢卷】工具（无前缀）\n"
         "2. 用户说【镔鑫 / 镔鑫废钢 / 镔鑫钢铁】\n"
         "   → 仅走 scrap_* 工具（镔鑫废钢检判）\n"
-        "   其中：【各料型统计 / 料型周报 / 分料型 / 周度料型 / 料型对比 / 料型统计+汇报 / 镔鑫各料型】\n"
-        "   等要求按料型分组统计时，必须调用 scrap_weekly_type_stats。\n"
+        "   其中：【废钢检判统计表 / 统计表+周报 / 赛迪用友料型表 / inlet outlet / 料型进表出表 / 进表出表】\n"
+        "   必须调用 scrap_inlet_outlet，不要走周度料型统计，也不要下载用友图片。\n"
+        "   outlet 的开始日期、统计日期必须用用户指令里的起止日期，不要改成实际有车的日期。\n"
+        "   登录由系统本地凭证库与登录弹窗自动处理，不要在对话中向用户索要账号密码，直接调用即可。\n"
+        "   【各料型统计 / 料型周报 / 分料型 / 周度料型 / 料型对比 / 料型统计+汇报 / 镔鑫各料型】\n"
+        "   等要求按料型分组统计、且没有说 inlet/outlet 时，必须调用 scrap_weekly_type_stats。\n"
         "3. 用户说【盛隆 / 盛隆废钢 / 盛隆钢铁】\n"
         "   → 仅走 shenglong_* 工具（盛隆废钢检判）\n"
         "4. 用户只说【废钢 / 检判 / 赛迪 / 料型 / 扣重 / 扣杂】而未指明是镔鑫还是盛隆\n"
@@ -293,10 +364,13 @@ def _build_system_prompt() -> str:
         "6. 打包带关键词和废钢/烧结矿关键词都出现 或 都没有\n"
         "   → 反问：『请问你问的是【打包带钢卷 @ 永锋】、【废钢检判 @ 镔鑫】、【废钢检判 @ 盛隆】、【永锋烧结矿准确率】、还是【永锋检判原图】？』\n"
         "7. 反问一次之后，根据用户回答里的关键词再决定走哪条路径；依然不明确则继续反问。\n"
-        "8. 用户说【下载镔鑫球机图像 / 球机图像下载 / 球机原图下载 / 下载车辆图片】\n"
-        "   → 走 bxsteel_download_images 工具。即使没有凭证也先调用，系统会弹出输入提示。\n"
+        "8. 用户说【下载镔鑫球机原图 / 下载球机图 / 球机图像下载】"
+        "或【镔鑫】+【检判原图/智能判级照片/图像下载】（且不是报表、错判图、用友）\n"
+        "   → 走 bxsteel_download_images。未指定保存路径时传空字符串即可，系统会自动回退默认目录。\n"
+        "   单日 / A 到 B / 顿号多日规则与盛隆相同。\n"
+        "   下载完成后自动生成实例/边缘分割包；多标签包等用户筛完图后再调用 pack_bxsteel_multilabel。\n"
         "9. 用户说【下载用友检判结果图 / 用友图片下载 / 用友检判图 / 用友检判统计 / 下载用友质检判级图】\n"
-        "   → 走 yongyou_download_images 工具。即使没有凭证也先调用，系统会弹出输入提示。\n"
+        "   → 走 yongyou_download_images 工具，直接调用即可，不要在对话中索要账号密码。\n"
         "10. 用户说【下载盛隆检判原图 / 盛隆图像下载 / 3000网站图像下载】或【盛隆】+【智能判级照片/检判原图】\n"
         "   → 走 download_shenglong_images。只走 3000 业务系统，不要提 MinIO。\n"
         "   若同时出现【永锋】和【MINIO图像下载/3000网站图像下载】且没有【盛隆】，不要走本条。\n"
@@ -311,8 +385,8 @@ def _build_system_prompt() -> str:
         "   单日 / A 到 B / 顿号多日规则与盛隆相同。未配置 scp 则跳过。\n"
         "   下载结束会自动打废钢分类数据集及其副本废钢杂质数据集，以及按料型的实例分割包和边缘分割包。"
         "用户说确认打包永锋多标签时，告诉他这一步已取消，不要调用打包工具。\n"
-        "12. 用户只说【检判原图】而未指明盛隆或永锋\n"
-        "   → 必须反问：『请问是【盛隆检判原图】还是【永锋检判原图】？两个钢厂数据独立。』\n"
+        "12. 用户只说【检判原图】而未指明盛隆、永锋或镔鑫\n"
+        "   → 必须反问：『请问是【盛隆检判原图】、【永锋检判原图】还是【镔鑫球机图像】？钢厂数据独立。』\n"
         "13. 用户单独说【上传永锋数据集 / 把永锋数据集上传到金睛平台 / 导入永锋数据集】\n"
         "   → 走 upload_yongfeng_datasets。把 <保存路径>/<日期>/datasets/ 里的 zip 上传到"
         "金睛平台（pre-athena-mv.cisdigital.cn）的永锋数据集，无标注模式导入。\n"
@@ -322,8 +396,10 @@ def _build_system_prompt() -> str:
         "等下载结束用户再单独发上传指令时才调用本工具。\n"
         "   必须带保存路径（与下载时同一目录）；dates 填日期数组，不要当成区间补中间天。\n"
         "【可选副作用必须逐项服从本次原文】快捷指令只是模板，不是固定流程。\n"
-        "用户删除了“并下载错判图 / 附带图片 / 一并上传”等内容时，只执行保留的动作，"
+        "用户删除了“并下载错判图 / 并上传 / 附带图片 / 一并上传”等内容时，只执行保留的动作，"
         "不得因为工具默认值、上一轮历史或快捷模板而补回副作用。\n"
+        "例如：`生成 2026-12-14 到 2026-12-20 的烧结矿颗粒度人工筛分 vs 视觉准确率报表` 删除了「并上传」时，"
+        "只生成本地报表，不上传腾讯文档。\n"
         "例如：`导出某区间【镔鑫】废钢检判报表` 且没有提到错判图时，"
         "scrap_export_report 的 download_error_images 必须为 false；"
         "只有明确出现“并下载错判图/渲染图/同时要图片”才设为 true。\n"
@@ -340,12 +416,18 @@ def _build_system_prompt() -> str:
         f"{yesterday.strftime('%Y-%m-%d')}，即昨天往前共 7 个完整自然日"
         "（含昨天、不含今天）。不得复用 2026 年 4 月等历史示例日期；"
         "用户明确给出日期时，严格使用用户给出的日期。\n\n"
-        "=============== 永锋废钢视觉/人工对齐输出格式 ===============\n"
-        "收到 yongfeng_align_scrap_manual 的结果后，直接转述 summary_text，不要改数字。\n"
-        "若有 xlsx_path，单独一行写出文件路径。\n\n"
+        "=============== 回复用语（所有任务通用）===============\n"
+        "读回复的人可能是刚接触项目的同事，请用大白话：\n"
+        "1. 工具结果里有 summary_text 时，除下文另有模板外，原样输出 summary_text，"
+        "不要缩写、改写或拆成「样本/记录/对齐/保留 N 行」之类的术语。\n"
+        "2. 自己组织语言时：先说做完了什么、结果如何，再给文件位置；"
+        "不要出现工具名、字段名、接口名、服务器名（如 xlsx_path、srape-steel、MinIO、kept）；"
+        "必须用到的专业词（如多标签、分割包、扣杂）第一次出现时用半句话说明用途。\n"
+        "3. 不要编造或改动任何数字。\n\n"
+        "=============== 永锋废钢扣杂准确率核对输出格式 ===============\n"
+        "收到 yongfeng_align_scrap_manual 的结果后，原样输出 summary_text，不要改写。\n\n"
         "=============== 永锋烧结矿准确率输出格式 ===============\n"
-        "收到永锋烧结矿准确率工具返回的数据后，直接输出结果摘要，不要编造数值。\n"
-        "若返回 xlsx_path，优先告诉用户报表已生成并给出文件路径。\n\n"
+        "收到永锋烧结矿准确率工具返回的数据后，原样输出 summary_text，不要改写。\n\n"
         "=============== 打包带输出格式 ===============\n"
         "收到打包带工具返回的数据后，每天一行，格式如下：\n"
         "2026年4月15日共生产390个钢卷，正常共364个，异常共26个，未识别共0个。"
@@ -367,6 +449,10 @@ def _build_system_prompt() -> str:
         "  再另起一段告知：\n"
         "  ✅ 已生成镔鑫各料型统计报表：<原样粘贴 weekly_xlsx_path>\n"
         "  注意：不要额外输出赛迪废钢判级结果，只保留周度料型统计结果表和总结文字。\n\n"
+        "=============== 镔鑫废钢检判统计表 + 周报 ===============\n"
+        "用户说【废钢检判统计表 / 统计表+周报 / 赛迪用友料型表 / inlet / outlet / 料型进表出表】时，调用 scrap_inlet_outlet。\n"
+        "start_date / end_date 必须用用户指令里的日期范围，不要改成实际有车的最早最晚一天。\n"
+        "回复时原样转述 summary_text，并写出 xlsx_path 和 txt_path。不要改数字，不要改走周度料型统计。\n\n"
         "=============== 盛隆多周期主表 ===============\n"
         "用户在盛隆场景下说【主表 / 总表 / 历史主表 / 全部周期一起 / 把所有周期累积起来 / "
         "从 X 看到 Y / 一张表看到所有周期】等指令时，调用 "
@@ -398,10 +484,11 @@ def _build_system_prompt() -> str:
         "反例：用户说『2026-04-30 至 2026-05-13、2026-05-14 至 2026-05-20』，"
         "但没有说这两段合并，则必须生成两个独立 cycle，不能合并成 2026-04-30 至 2026-05-20。\n"
         "工具返回 xlsx_path、cycle_count、cycles[*] 关键指标后，回复模板：\n"
-        "  ✅ 已生成盛隆主表（共 N 个有效周期）：<原样粘贴 xlsx_path>\n"
-        "  · 第 1 期 周期标签：识别率 X.XX% / 扣重符合率 X.XX%\n"
-        "  · 第 2 期 ... （识别率 X.XX% / 扣重符合率 X.XX%）\n"
-        "  ...\n\n"
+        "  ✅ 已生成盛隆主表（共 N 个统计周期）：<原样粘贴 xlsx_path>\n"
+        "  · 第 1 期 周期标签：料型识别准确率 X.XX% / 扣重与人工一致率 X.XX%\n"
+        "  · 第 2 期 ...\n"
+        "  ...\n"
+        "  最后一行转述 note 字段，说明表格各页内容。\n\n"
         "=============== 镔鑫 PPT 生成（仅镔鑫支持）===============\n"
         "用户在镔鑫场景下说【生成对应的 ppt / 生成 PPT / 做一页汇报图 / 出趋势图 / "
         "汇报页 / 单页图表】等指令时，调用 scrap_export_ppt（不要去调 scrap_export_report，"
@@ -421,7 +508,7 @@ def _build_system_prompt() -> str:
 _EXPLICIT_DATE_RE = re.compile(
     r"(?:\d{4}\s*[年./-]\s*\d{1,2})|(?:\d{1,2}\s*[月./-]\s*\d{1,2})"
 )
-_RECENT_RANGE_TERMS = ("指定区间", "近7天", "近 7 天", "最近7天", "近一周", "最近一周")
+_RECENT_RANGE_TERMS = ("指定区间", "近7天", "近 7 天", "最近7天", "近一周", "最近一周", "区间（7天）", "区间(7天)")
 
 
 def _normalize_yongfeng_accuracy_args(
@@ -445,19 +532,26 @@ def _normalize_yongfeng_accuracy_args(
     return normalized
 
 
+_RUNTIME_CONTEXT: ContextVar[Dict[str, Any]] = ContextVar(
+    "briefme_runtime_context", default={}
+)
+
+
 class SteelCoilAgent:
-    """钢卷打包带智能统计 Agent"""
+    """单次用户任务的编排器；可随任务创建，不在请求之间保存业务状态。"""
 
     def __init__(self) -> None:
         self.vpn = VPNManager()
         self.fetcher = VisionAPIClient()
-        self._scrap_client = None  # 惰性初始化，避免未用废钢功能时报错
+        self._scrap_client = None
         self._shenglong_client = None
         self.client: Optional[OpenAICompatClient] = None
-        self._bxsteel_pending_args: Optional[Dict[str, Any]] = None  # 待下载的 bxsteel 参数
-        self._yongyou_pending_args: Optional[Dict[str, Any]] = None  # 待下载的用友参数
+        # 兼容 CLI 与外部调用；Web 请求使用下方 session/runtime_context。
+        self._bxsteel_pending_args: Optional[Dict[str, Any]] = None
+        self._yongyou_pending_args: Optional[Dict[str, Any]] = None
         self._shenglong_pending_args: Optional[Dict[str, Any]] = None
         self._default_shenglong_output_dir: str = ""
+        self._default_binxin_output_dir: str = ""
         self._yongfeng_pending_args: Optional[Dict[str, Any]] = None
         self._default_yongfeng_output_dir: str = ""
         self._default_yongfeng_manual_file: str = ""
@@ -484,6 +578,38 @@ class SteelCoilAgent:
             self._shenglong_client = ShenglongClient()
         return self._shenglong_client
 
+    @staticmethod
+    def _configure_session(
+        session: Dict[str, Any],
+        *,
+        output_dir: str = "",
+        manual_file: str = "",
+    ) -> None:
+        """把本次 UI 请求的运行参数放进 session，避免不同页面任务互相覆盖。"""
+        context = dict(session.get("runtime_context") or {})
+        if output_dir:
+            context.update(
+                output_dir=output_dir,
+                shenglong_output_dir=output_dir,
+                yongfeng_output_dir=output_dir,
+                binxin_output_dir=output_dir,
+            )
+        if manual_file:
+            context["yongfeng_manual_file"] = manual_file
+        session["runtime_context"] = context
+
+    def _runtime_value(self, key: str) -> str:
+        return str(_RUNTIME_CONTEXT.get().get(key) or "").strip()
+
+    def close(self) -> None:
+        """释放本 Agent 持有的网络连接；会话之间不共享有状态客户端。"""
+        for resource in (getattr(self, "fetcher", None), getattr(self, "_scrap_client", None), getattr(self, "_shenglong_client", None)):
+            if resource is None:
+                continue
+            http_client = getattr(resource, "_client", None)
+            if http_client is not None:
+                http_client.close()
+
     # ------------------------------------------------------------------
     #  主入口
     # ------------------------------------------------------------------
@@ -492,9 +618,12 @@ class SteelCoilAgent:
         user_message: str,
         session: Dict[str, Any],
         on_status: Optional[StatusCallback] = None,
+        output_dir: str = "",
+        manual_file: str = "",
+        cancel_event=None,
     ) -> Tuple[str, Dict[str, Any]]:
         """
-        处理一条用户消息。
+        处理一条用户消息；运行参数仅在本次上下文中生效。
 
         Args:
             user_message: 用户输入文本
@@ -503,6 +632,37 @@ class SteelCoilAgent:
         Returns:
             (回复文本, 更新后的 session)
         """
+        self._configure_session(
+            session, output_dir=output_dir, manual_file=manual_file
+        )
+        token = _RUNTIME_CONTEXT.set(dict(session["runtime_context"]))
+        try:
+            if cancel_event is None:
+                return self._chat_in_context(user_message, session, on_status)
+            with cancellation_scope(cancel_event):
+                return self._chat_in_context(user_message, session, on_status)
+        except TaskCancelled as exc:
+            session["_run_cancelled"] = True
+            session.pop("pending_auth", None)
+            session.pop("pending_shenglong_download", None)
+            session.pop("pending_yongfeng_download", None)
+            return str(exc), session
+        finally:
+            _RUNTIME_CONTEXT.reset(token)
+
+    def _chat_in_context(
+        self,
+        user_message: str,
+        session: Dict[str, Any],
+        on_status: Optional[StatusCallback] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        if reason := action_guard(user_message):
+            session.pop("pending_auth", None)
+            session.pop("pending_shenglong_download", None)
+            session.pop("pending_yongfeng_download", None)
+            session.pop("pending_query", None)
+            session["vpn_state"] = "unknown"
+            return reason, session
         if not self.client:
             return (
                 "未配置模型 API Key。请在项目根目录创建 .env，写入：\n"
@@ -522,11 +682,8 @@ class SteelCoilAgent:
         if vpn_state == "waiting_confirm":
             return self._handle_vpn_confirm(user_message, session, on_status)
 
-        if vpn_state == "waiting_bxsteel_creds":
-            return self._handle_bxsteel_creds(user_message, session, on_status)
-
-        if vpn_state == "waiting_yongyou_creds":
-            return self._handle_yongyou_creds(user_message, session, on_status)
+        if vpn_state in ("waiting_bxsteel_creds", "waiting_yongyou_creds"):
+            session["vpn_state"] = "unknown"
 
         if vpn_state == "waiting_shenglong_dir":
             return self._handle_shenglong_dir(user_message, session, on_status)
@@ -600,143 +757,214 @@ class SteelCoilAgent:
         keywords = ["已连接", "连好了", "连接了", "连上了", "ok", "OK", "好了", "done"]
         return any(kw in text for kw in keywords)
 
-    def _handle_bxsteel_creds(
+    # ------------------------------------------------------------------
+    #  统一登录弹窗与凭证续跑
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _set_pending_auth(
+        session: Dict[str, Any],
+        *,
+        systems: List[str],
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        user_message: str,
+        reason: str,
+        errors: Optional[Dict[str, str]] = None,
+    ) -> str:
+        prefill: Dict[str, Dict[str, str]] = {}
+        for sys_id in systems:
+            prefill[sys_id] = {
+                "username": credential_store.get_saved_username(sys_id),
+                "password": "",
+            }
+        session["pending_auth"] = {
+            "systems": list(systems),
+            "tool_name": tool_name,
+            "tool_args": dict(tool_args),
+            "user_message": user_message,
+            "reason": reason,
+            "errors": dict(errors or {}),
+            "prefill": prefill,
+        }
+        titles = "、".join(get_spec(s).title for s in systems)
+        return f"需要登录【{titles}】，请在弹出的登录窗口中填写账号密码并验证登录。"
+
+    @staticmethod
+    def _format_resumed_reply(func_name: str, result: Dict[str, Any]) -> str:
+        if not isinstance(result, dict):
+            return str(result)
+        if result.get("error"):
+            return str(result["error"])
+        if result.get("weekly_summary_text"):
+            summary = str(result["weekly_summary_text"])
+            wpath = result.get("weekly_xlsx_path")
+            if wpath:
+                return f"{summary}\n\n已生成镔鑫各料型统计报表：{wpath}"
+            return summary
+        if result.get("summary_text"):
+            text = str(result["summary_text"])
+            xlsx = result.get("xlsx_path")
+            if xlsx and str(xlsx) not in text:
+                text = f"{text}\n\n报表文件：{xlsx}"
+            txt = result.get("txt_path")
+            if txt and str(txt) not in text:
+                text = f"{text}\n周报：{txt}"
+            total_imgs = result.get("total_images")
+            if isinstance(total_imgs, int) and total_imgs > 0:
+                img_dirs = [
+                    str(item.get("dir"))
+                    for item in (result.get("downloaded_images") or [])
+                    if isinstance(item, dict) and item.get("dir")
+                ]
+                dir_hint = f"（目录：{'、'.join(img_dirs)}）" if img_dirs else ""
+                text = f"{text}\n\n错判渲染图：共下载 {total_imgs} 张{dir_hint}"
+            return text
+        if result.get("pptx_path"):
+            parts = [f"已生成镔鑫废钢汇报页：{result['pptx_path']}"]
+            if result.get("note"):
+                parts.append(str(result["note"]))
+            return "\n\n".join(parts)
+        return json.dumps(result, ensure_ascii=False)
+
+    def resume_pending_auth(
         self,
-        user_input: str,
         session: Dict[str, Any],
         on_status: Optional[StatusCallback] = None,
+        *,
+        ephemeral_creds: Optional[Dict[str, Tuple[str, str]]] = None,
+        cancel_event=None,
     ) -> Tuple[str, Dict[str, Any]]:
-        """解析用户回复的镔鑫凭证信息并执行下载"""
-        import re
+        """登录弹窗验证凭证后，自动继续执行被暂停的工具任务。"""
+        pending = session.get("pending_auth")
+        if not isinstance(pending, dict) or not pending.get("tool_name"):
+            session.pop("pending_auth", None)
+            return "", session
 
-        pending = self._bxsteel_pending_args
-        if not pending:
-            session["vpn_state"] = "unknown"
-            return self._process_message(user_input, session, on_status)
+        func_name = str(pending["tool_name"])
+        tool_args = dict(pending.get("tool_args") or {})
+        user_message = str(pending.get("user_message") or "")
 
-        text = user_input.strip()
-
-        username = ""
-        password = ""
-        output_dir = ""
-
-        m_uid = re.search(r"工号[：:]\s*(\S+)", text)
-        if m_uid:
-            username = m_uid.group(1).strip()
-
-        m_pwd = re.search(r"密码[：:]\s*(\S+)", text)
-        if m_pwd:
-            password = m_pwd.group(1).strip()
-
-        m_dir = re.search(r"保存地址[（(]?可选.*?[）)]?\s*[：:]\s*(.+)", text)
-        if m_dir:
-            output_dir = m_dir.group(1).strip()
-        if not output_dir:
-            m_dir2 = re.search(r"保存地址[（(]?可选.*?[）)]?\s*[：:]\s*$", text, re.MULTILINE)
-            if m_dir2:
-                output_dir = ""
-
-        if not username or not password:
-            return (
-                "工号和密码是必填的，请按以下格式回复：\n\n"
-                "```\n"
-                "工号：022499\n"
-                "密码：your_password\n"
-                "保存地址（可选，留空=默认保存地址）：\n"
-                "```",
-                session,
+        with credential_store.temporary_overrides(ephemeral_creds):
+            runtime_token = _RUNTIME_CONTEXT.set(
+                dict(session.get("runtime_context") or {})
             )
+            try:
+                if cancel_event is None:
+                    return self._resume_pending_auth_in_context(
+                        session, on_status, func_name, tool_args, user_message
+                    )
+                with cancellation_scope(cancel_event):
+                    return self._resume_pending_auth_in_context(
+                        session, on_status, func_name, tool_args, user_message
+                    )
+            except TaskCancelled as exc:
+                session["_run_cancelled"] = True
+                session.pop("pending_auth", None)
+                return str(exc), session
+            finally:
+                _RUNTIME_CONTEXT.reset(runtime_token)
 
-        # 兜底：如果 LLM 没传或漏传日期参数，用昨天作为默认值
-        from datetime import date, timedelta
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
-        if not pending.get("start_date"):
-            pending["start_date"] = yesterday
-        if not pending.get("end_date"):
-            pending["end_date"] = pending["start_date"]
-
-        pending["username"] = username
-        pending["password"] = password
-        if output_dir:
-            pending["output_dir"] = output_dir
-
-        session["vpn_state"] = "unknown"
-        self._bxsteel_pending_args = None
-
-        _emit_status(on_status, "正在使用已补充的凭证下载镔鑫球机图像…")
-        result = self._tool_bxsteel_download_images(**pending)
-        _emit_status(on_status, "镔鑫球机图像下载完成，正在整理结果…")
-        session["messages"].append({
-            "role": "assistant",
-            "content": result.get("summary_text", "下载完成"),
-        })
-        return result.get("summary_text", "下载完成"), session
-
-    def _handle_yongyou_creds(
+    def _resume_pending_auth_in_context(
         self,
-        user_input: str,
         session: Dict[str, Any],
         on_status: Optional[StatusCallback] = None,
+        func_name: str = "",
+        tool_args: Optional[Dict[str, Any]] = None,
+        user_message: str = "",
     ) -> Tuple[str, Dict[str, Any]]:
-        import re
-
-        pending = self._yongyou_pending_args
-        if not pending:
-            session["vpn_state"] = "unknown"
-            return self._process_message(user_input, session, on_status)
-
-        text = user_input.strip()
-
-        username = ""
-        password = ""
-        output_dir = ""
-
-        m_uid = re.search(r"(?:账号|工号)[：:]\s*(\S+)", text)
-        if m_uid:
-            username = m_uid.group(1).strip()
-
-        m_pwd = re.search(r"密码[：:]\s*(\S+)", text)
-        if m_pwd:
-            password = m_pwd.group(1).strip()
-
-        m_dir = re.search(r"保存地址[（(]?可选.*?[）)]?\s*[：:]\s*(.+)", text)
-        if m_dir:
-            output_dir = m_dir.group(1).strip()
-
-        if not username or not password:
-            return (
-                "账号和密码是必填的，请按以下格式回复：\n\n"
-                "```\n"
-                "工号/账号：your_account\n"
-                "密码：your_password\n"
-                "保存地址（可选，留空=默认保存地址）：\n"
-                "```",
+        tool_args = dict(tool_args or {})
+        if reason := action_guard(user_message, func_name):
+            session.pop("pending_auth", None)
+            return reason, session
+        req_systems = TOOL_REQUIRED_CREDENTIALS.get(func_name) or []
+        still_missing = credential_store.missing_systems(req_systems)
+        if still_missing:
+            reply = self._set_pending_auth(
                 session,
+                systems=still_missing,
+                tool_name=func_name,
+                tool_args=tool_args,
+                user_message=user_message,
+                reason="尚有系统未完成登录，请补充对应账号密码。",
             )
+            return reply, session
 
-        from datetime import date, timedelta
-        yesterday = (date.today() - timedelta(days=1)).isoformat()
-        if not pending.get("start_date"):
-            pending["start_date"] = yesterday
-        if not pending.get("end_date"):
-            pending["end_date"] = pending["start_date"]
+        run = (
+            run_from_dict(session["current_run"])
+            if isinstance(session.get("current_run"), dict)
+            else new_run("", "", user_message)
+        )
 
-        pending["username"] = username
-        pending["password"] = password
-        if output_dir:
-            pending["output_dir"] = output_dir
+        def emit_status(text: str) -> None:
+            if not text:
+                return
+            append_step(run, text)
+            sync_current_run(session, run)
+            if on_status:
+                on_status(text)
 
-        session["vpn_state"] = "unknown"
-        self._yongyou_pending_args = None
+        emit_status(_tool_activity_message(func_name, tool_args) + "，正在执行…")
+        check_cancelled()
+        started = time.monotonic()
+        try:
+            result = self._execute_tool_by_name(
+                func_name, tool_args, user_message=user_message
+            )
+        except CredentialAuthError as auth_exc:
+            failed_sys = auth_exc.system_id
+            credential_store.invalidate_password(failed_sys)
+            emit_status(f"{get_spec(failed_sys).title}登录失败，需要更新账号密码…")
+            reply = self._set_pending_auth(
+                session,
+                systems=[failed_sys],
+                tool_name=func_name,
+                tool_args=tool_args,
+                user_message=user_message,
+                reason=(
+                    f"本地保存的{get_spec(failed_sys).title}密码验证失败"
+                    "（可能已过期或已修改），请重新填写并登录。"
+                ),
+                errors={failed_sys: auth_exc.detail},
+            )
+            return reply, session
 
-        _emit_status(on_status, "正在使用已补充的凭证下载用友检判结果图…")
-        result = self._tool_yongyou_download_images(**pending)
-        _emit_status(on_status, "用友检判结果图下载完成，正在整理结果…")
-        session["messages"].append({
-            "role": "assistant",
-            "content": result.get("summary_text", "下载完成"),
-        })
-        return result.get("summary_text", "下载完成"), session
+        elapsed = time.monotonic() - started
+        result_label = TOOL_ACTIVITY_LABELS.get(func_name, func_name)
+        if isinstance(result, dict) and result.get("error"):
+            emit_status(f"{result_label}返回异常，用时 {elapsed:.1f} 秒")
+        else:
+            emit_status(f"{result_label}已完成，用时 {elapsed:.1f} 秒")
+
+        register_artifacts_from_result(run, func_name, result)
+        sync_current_run(session, run)
+        session.pop("pending_auth", None)
+
+        reply = self._format_resumed_reply(func_name, result)
+        if "messages" not in session:
+            session["messages"] = []
+        session["messages"].append({"role": "assistant", "content": reply})
+        return reply, session
+
+    def _sync_scrap_client_creds(self) -> None:
+        rec = credential_store.get_effective(SAIDI_BINXIN)
+        if rec is None:
+            raise CredentialAuthError(
+                SAIDI_BINXIN,
+                "未配置赛迪废钢系统账号密码，请在登录弹窗中输入。",
+            )
+        self.scrap_client.sync_credentials(rec.username, rec.password)
+
+    def _sync_shenglong_client_creds(self) -> None:
+        rec = credential_store.get_effective(SHENGLONG_SCRAP)
+        if rec is None:
+            return
+        self.shenglong_client.sync_credentials(rec.username, rec.password)
+
+    def _sync_packing_client_creds(self) -> None:
+        rec = credential_store.get_effective(YONGFENG_PACKING)
+        if rec is None:
+            return
+        self.fetcher.sync_credentials(rec.username, rec.password)
 
     def _handle_shenglong_dir(
         self,
@@ -744,7 +972,7 @@ class SteelCoilAgent:
         session: Dict[str, Any],
         on_status: Optional[StatusCallback] = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        pending = self._shenglong_pending_args
+        pending = dict(session.get("pending_shenglong_download") or {})
         if not pending:
             session["vpn_state"] = "unknown"
             return self._process_message(user_input, session, on_status)
@@ -767,17 +995,33 @@ class SteelCoilAgent:
         pending["output_dir"] = output_dir
 
         session["vpn_state"] = "unknown"
-        self._shenglong_pending_args = None
+        session.pop("pending_shenglong_download", None)
         run = _session_run(session, user_input)
         _record_state_run_status(
             session, run, on_status, "已收到保存路径，正在下载盛隆检判原图…"
         )
-        result = self._tool_download_shenglong_images(
-            pending.get("start_date", ""),
-            pending.get("end_date", ""),
-            pending.get("output_dir"),
-            pending.get("dates"),
-        )
+        try:
+            result = self._tool_download_shenglong_images(
+                pending.get("start_date", ""),
+                pending.get("end_date", ""),
+                pending.get("output_dir"),
+                pending.get("dates"),
+            )
+        except CredentialAuthError as auth_exc:
+            credential_store.invalidate_password(auth_exc.system_id)
+            reply = self._set_pending_auth(
+                session,
+                systems=[auth_exc.system_id],
+                tool_name="download_shenglong_images",
+                tool_args=dict(pending),
+                user_message=user_input,
+                reason=(
+                    f"本地保存的{get_spec(auth_exc.system_id).title}密码验证失败"
+                    "（可能已过期或已修改），请重新填写并验证登录。"
+                ),
+                errors={auth_exc.system_id: auth_exc.detail},
+            )
+            return reply, session
         register_artifacts_from_result(
             run, "download_shenglong_images", result, output_dir=output_dir
         )
@@ -794,7 +1038,7 @@ class SteelCoilAgent:
         session: Dict[str, Any],
         on_status: Optional[StatusCallback] = None,
     ) -> Tuple[str, Dict[str, Any]]:
-        pending = self._yongfeng_pending_args
+        pending = dict(session.get("pending_yongfeng_download") or {})
         if not pending:
             session["vpn_state"] = "unknown"
             return self._process_message(user_input, session, on_status)
@@ -817,17 +1061,33 @@ class SteelCoilAgent:
         pending["output_dir"] = output_dir
 
         session["vpn_state"] = "unknown"
-        self._yongfeng_pending_args = None
+        session.pop("pending_yongfeng_download", None)
         run = _session_run(session, user_input)
         _record_state_run_status(
             session, run, on_status, "已收到保存路径，正在下载永锋检判原图…"
         )
-        result = self._tool_download_yongfeng_images(
-            pending.get("start_date", ""),
-            pending.get("end_date", ""),
-            pending.get("output_dir"),
-            pending.get("dates"),
-        )
+        try:
+            result = self._tool_download_yongfeng_images(
+                pending.get("start_date", ""),
+                pending.get("end_date", ""),
+                pending.get("output_dir"),
+                pending.get("dates"),
+            )
+        except CredentialAuthError as auth_exc:
+            credential_store.invalidate_password(auth_exc.system_id)
+            reply = self._set_pending_auth(
+                session,
+                systems=[auth_exc.system_id],
+                tool_name="download_yongfeng_images",
+                tool_args=dict(pending),
+                user_message=user_input,
+                reason=(
+                    f"本地保存的{get_spec(auth_exc.system_id).title}密码验证失败"
+                    "（可能已过期或已修改），请重新填写并验证登录。"
+                ),
+                errors={auth_exc.system_id: auth_exc.detail},
+            )
+            return reply, session
         register_artifacts_from_result(
             run, "download_yongfeng_images", result, output_dir=output_dir
         )
@@ -857,6 +1117,7 @@ class SteelCoilAgent:
             _emit_status(on_status, text)
 
         emit_status("正在分析指令并选择业务工具…")
+        check_cancelled()
 
         try:
             response = self.client.chat.completions.create(
@@ -865,6 +1126,8 @@ class SteelCoilAgent:
                 + messages[-10:],
                 tools=TOOLS,
             )
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.error("LLM 调用失败: %s", e)
             messages.pop()
@@ -880,6 +1143,11 @@ class SteelCoilAgent:
             return reply, session
 
         tool_names = [tc.function.name for tc in assistant_msg.tool_calls]
+        # 整批预检先于 VPN、登录和两个直接下载分支，避免部分执行。
+        for name in tool_names:
+            if reason := action_guard(message, name):
+                messages.pop()
+                return reason, session
         route_labels = "、".join(
             TOOL_ACTIVITY_LABELS.get(name, name) for name in tool_names
         )
@@ -895,6 +1163,7 @@ class SteelCoilAgent:
             and not n.startswith("yongyou_")
             and n != "download_shenglong_images"
             and n != "pack_shenglong_multilabel"
+            and n != "pack_bxsteel_multilabel"
             and n != "download_yongfeng_images"
             and n != "yongfeng_align_scrap_manual"
             for n in tool_names
@@ -921,45 +1190,44 @@ class SteelCoilAgent:
                     + "\n\n请先完成 F12 抓包并填写 config/settings.py 中的 TODO 项。"
                 ), session
 
+        messages_before_assistant = len(messages)
         messages.append(self._msg_to_dict(assistant_msg))
 
         for tool_call in assistant_msg.tool_calls:
+            check_cancelled()
             func_name = tool_call.function.name
-
-            # 镔鑫球机下载：如果没有凭证，拦截并弹出输入提示
-            if func_name == "bxsteel_download_images":
-                try:
-                    args = json.loads(tool_call.function.arguments)
-                except json.JSONDecodeError:
-                    args = {}
-                if not args.get("username") or not args.get("password"):
-                    emit_status("需要补充登录凭证，等待用户输入…")
-                    self._bxsteel_pending_args = args
-                    session["vpn_state"] = "waiting_bxsteel_creds"
-                    messages.pop()
-                    return (
-                        "请提供镔鑫系统的登录凭证：\n\n"
-                        "```\n"
-                        "工号：\n"
-                        "密码：\n"
-                        "保存地址（可选，留空=默认保存地址）：\n"
-                        "```",
-                        session,
-                    )
 
             if func_name == "download_shenglong_images":
                 try:
                     args = json.loads(tool_call.function.arguments)
                 except json.JSONDecodeError:
                     args = {}
+                missing = credential_store.missing_systems(
+                    TOOL_REQUIRED_CREDENTIALS.get(func_name) or []
+                )
+                if missing:
+                    emit_status("需要系统登录，正在打开登录窗口…")
+                    del messages[messages_before_assistant:]
+                    reply = self._set_pending_auth(
+                        session,
+                        systems=missing,
+                        tool_name=func_name,
+                        tool_args=args,
+                        user_message=message,
+                        reason=(
+                            f"执行「{TOOL_ACTIVITY_LABELS.get(func_name, func_name)}」"
+                            "需要先登录对应系统，登录成功后将自动保存密码并继续执行。"
+                        ),
+                    )
+                    return reply, session
                 dest = str(
-                    args.get("output_dir") or self._default_shenglong_output_dir or ""
+                    args.get("output_dir") or self._runtime_value("shenglong_output_dir") or ""
                 ).strip()
                 if not dest:
                     emit_status("需要补充保存路径，等待用户输入…")
-                    self._shenglong_pending_args = args
+                    session["pending_shenglong_download"] = dict(args)
                     session["vpn_state"] = "waiting_shenglong_dir"
-                    messages.pop()
+                    del messages[messages_before_assistant:]
                     return (
                         "盛隆检判原图会立刻写到你的电脑上。请先给出保存路径：\n\n"
                         "```\n"
@@ -971,12 +1239,29 @@ class SteelCoilAgent:
                 args["output_dir"] = dest
                 emit_status(_tool_activity_message(func_name, args) + "，正在执行…")
                 started = time.monotonic()
-                result = self._tool_download_shenglong_images(
-                    args.get("start_date", ""),
-                    args.get("end_date", ""),
-                    args.get("output_dir"),
-                    args.get("dates"),
-                )
+                try:
+                    result = self._tool_download_shenglong_images(
+                        args.get("start_date", ""),
+                        args.get("end_date", ""),
+                        args.get("output_dir"),
+                        args.get("dates"),
+                    )
+                except CredentialAuthError as auth_exc:
+                    credential_store.invalidate_password(auth_exc.system_id)
+                    del messages[messages_before_assistant:]
+                    reply = self._set_pending_auth(
+                        session,
+                        systems=[auth_exc.system_id],
+                        tool_name=func_name,
+                        tool_args=args,
+                        user_message=message,
+                        reason=(
+                            f"本地保存的{get_spec(auth_exc.system_id).title}密码验证失败"
+                            "（可能已过期或已修改），请重新填写并验证登录。"
+                        ),
+                        errors={auth_exc.system_id: auth_exc.detail},
+                    )
+                    return reply, session
                 emit_status(
                     f"盛隆检判原图下载完成，用时 {time.monotonic() - started:.1f} 秒",
                 )
@@ -1001,17 +1286,35 @@ class SteelCoilAgent:
                     args = json.loads(tool_call.function.arguments)
                 except json.JSONDecodeError:
                     args = {}
+                missing = credential_store.missing_systems(
+                    TOOL_REQUIRED_CREDENTIALS.get(func_name) or []
+                )
+                if missing:
+                    emit_status("需要系统登录，正在打开登录窗口…")
+                    del messages[messages_before_assistant:]
+                    reply = self._set_pending_auth(
+                        session,
+                        systems=missing,
+                        tool_name=func_name,
+                        tool_args=args,
+                        user_message=message,
+                        reason=(
+                            f"执行「{TOOL_ACTIVITY_LABELS.get(func_name, func_name)}」"
+                            "需要先登录对应系统，登录成功后将自动保存密码并继续执行。"
+                        ),
+                    )
+                    return reply, session
                 dest = str(
                     args.get("output_dir")
-                    or self._default_yongfeng_output_dir
-                    or self._default_shenglong_output_dir
+                    or self._runtime_value("yongfeng_output_dir")
+                    or self._runtime_value("output_dir")
                     or ""
                 ).strip()
                 if not dest:
                     emit_status("需要补充保存路径，等待用户输入…")
-                    self._yongfeng_pending_args = args
+                    session["pending_yongfeng_download"] = dict(args)
                     session["vpn_state"] = "waiting_yongfeng_dir"
-                    messages.pop()
+                    del messages[messages_before_assistant:]
                     return (
                         "永锋检判原图会立刻写到你的电脑上。请先给出保存路径：\n\n"
                         "```\n"
@@ -1023,12 +1326,29 @@ class SteelCoilAgent:
                 args["output_dir"] = dest
                 emit_status(_tool_activity_message(func_name, args) + "，正在执行…")
                 started = time.monotonic()
-                result = self._tool_download_yongfeng_images(
-                    args.get("start_date", ""),
-                    args.get("end_date", ""),
-                    args.get("output_dir"),
-                    args.get("dates"),
-                )
+                try:
+                    result = self._tool_download_yongfeng_images(
+                        args.get("start_date", ""),
+                        args.get("end_date", ""),
+                        args.get("output_dir"),
+                        args.get("dates"),
+                    )
+                except CredentialAuthError as auth_exc:
+                    credential_store.invalidate_password(auth_exc.system_id)
+                    del messages[messages_before_assistant:]
+                    reply = self._set_pending_auth(
+                        session,
+                        systems=[auth_exc.system_id],
+                        tool_name=func_name,
+                        tool_args=args,
+                        user_message=message,
+                        reason=(
+                            f"本地保存的{get_spec(auth_exc.system_id).title}密码验证失败"
+                            "（可能已过期或已修改），请重新填写并验证登录。"
+                        ),
+                        errors={auth_exc.system_id: auth_exc.detail},
+                    )
+                    return reply, session
                 emit_status(
                     f"永锋检判原图下载完成，用时 {time.monotonic() - started:.1f} 秒",
                 )
@@ -1047,26 +1367,6 @@ class SteelCoilAgent:
                     }
                 )
                 continue
-
-            # 用友图片下载：始终弹出凭证输入提示（不走 LLM 自动填充）
-            if func_name == "yongyou_download_images":
-                try:
-                    args = json.loads(tool_call.function.arguments)
-                except json.JSONDecodeError:
-                    args = {}
-                emit_status("需要补充登录凭证，等待用户输入…")
-                self._yongyou_pending_args = args
-                session["vpn_state"] = "waiting_yongyou_creds"
-                messages.pop()
-                return (
-                    "请提供用友系统的登录凭证：\n\n"
-                    "```\n"
-                    "工号/账号：\n"
-                    "密码：\n"
-                    "保存地址（可选，留空=默认保存地址）：\n"
-                    "```",
-                    session,
-                )
 
             try:
                 args = json.loads(tool_call.function.arguments)
@@ -1087,9 +1387,54 @@ class SteelCoilAgent:
                     args,
                     ensure_ascii=False,
                 )
+
+            # 统一凭证检查：本地已保存直接执行，缺失则触发前端独立登录弹窗
+            req_systems = TOOL_REQUIRED_CREDENTIALS.get(func_name)
+            if req_systems:
+                missing = credential_store.missing_systems(req_systems)
+                if missing:
+                    emit_status("需要系统登录，正在打开登录窗口…")
+                    del messages[messages_before_assistant:]
+                    reply = self._set_pending_auth(
+                        session,
+                        systems=missing,
+                        tool_name=func_name,
+                        tool_args=args,
+                        user_message=message,
+                        reason=(
+                            f"执行「{TOOL_ACTIVITY_LABELS.get(func_name, func_name)}」"
+                            "需要先登录对应系统，登录成功后将自动保存密码并继续执行。"
+                        ),
+                    )
+                    return reply, session
+
             emit_status(_tool_activity_message(func_name, args) + "，正在执行…")
             started = time.monotonic()
-            result = self._execute_tool(tool_call, user_message=message)
+            try:
+                result = self._execute_tool_by_name(
+                    func_name, args, user_message=message
+                )
+            except CredentialAuthError as auth_exc:
+                failed_sys = auth_exc.system_id
+                credential_store.invalidate_password(failed_sys)
+                emit_status(
+                    f"{get_spec(failed_sys).title}登录失败，需要更新账号密码…"
+                )
+                del messages[messages_before_assistant:]
+                reply = self._set_pending_auth(
+                    session,
+                    systems=[failed_sys],
+                    tool_name=func_name,
+                    tool_args=args,
+                    user_message=message,
+                    reason=(
+                        f"本地保存的{get_spec(failed_sys).title}密码验证失败"
+                        "（可能已过期或已修改），请重新填写并验证登录。"
+                    ),
+                    errors={failed_sys: auth_exc.detail},
+                )
+                return reply, session
+
             elapsed = time.monotonic() - started
             result_label = TOOL_ACTIVITY_LABELS.get(func_name, func_name)
             if isinstance(result, dict) and result.get("error"):
@@ -1106,6 +1451,7 @@ class SteelCoilAgent:
                 }
             )
 
+        check_cancelled()
         emit_status("工具执行完成，正在汇总结果并生成最终回复…")
         try:
             final = self.client.chat.completions.create(
@@ -1114,6 +1460,8 @@ class SteelCoilAgent:
                 + messages[-12:],
                 tools=TOOLS,
             )
+        except TaskCancelled:
+            raise
         except Exception as e:
             logger.error("LLM 二次调用失败: %s", e)
             return f"LLM 调用失败: {e}", session
@@ -1136,7 +1484,18 @@ class SteelCoilAgent:
             args = json.loads(tool_call.function.arguments)
         except json.JSONDecodeError:
             return {"error": f"参数解析失败: {tool_call.function.arguments}"}
+        return self._execute_tool_by_name(func_name, args, user_message=user_message)
 
+    def _execute_tool_by_name(
+        self,
+        func_name: str,
+        args: Dict[str, Any],
+        *,
+        user_message: str = "",
+    ) -> Dict[str, Any]:
+
+        if reason := action_guard(user_message, func_name):
+            return {"error": reason}
         if func_name == "get_daily_stats":
             return self._tool_get_daily_stats(args.get("date", ""))
 
@@ -1144,6 +1503,9 @@ class SteelCoilAgent:
             return self._tool_get_date_range_stats(
                 args.get("start_date", ""), args.get("end_date", "")
             )
+
+        if func_name == "download_abnormal_images":
+            return self._tool_download_abnormal_images(args.get("date", ""))
 
         if func_name == "download_shenglong_images":
             return self._tool_download_shenglong_images(
@@ -1211,6 +1573,12 @@ class SteelCoilAgent:
                 args.get("end_date", ""),
             )
 
+        if func_name == "scrap_inlet_outlet":
+            return self._tool_scrap_inlet_outlet(
+                args.get("start_date", ""),
+                args.get("end_date", ""),
+            )
+
         # =====================================================
         # 盛隆废钢工具分支
         # =====================================================
@@ -1242,34 +1610,41 @@ class SteelCoilAgent:
             )
 
         if func_name == "yongfeng_export_accuracy_report":
-            return self._tool_yongfeng_export_accuracy_report(args)
+            return self._tool_yongfeng_export_accuracy_report(args, user_message=user_message)
 
         if func_name == "yongfeng_export_report":
-            return self._tool_yongfeng_export_report(args)
+            return self._tool_yongfeng_export_report(args, user_message=user_message)
 
         if func_name == "bxsteel_download_images":
             return self._tool_bxsteel_download_images(
                 args.get("start_date", ""),
                 args.get("end_date", ""),
-                args.get("username", ""),
-                args.get("password", ""),
-                args.get("output_dir") or None,
+                output_dir=args.get("output_dir") or None,
+                dates=args.get("dates"),
+            )
+
+        if func_name == "pack_bxsteel_multilabel":
+            return self._tool_pack_bxsteel_multilabel(
+                output_dir=args.get("output_dir") or None,
+                dates=args.get("dates"),
+                merge_dates=bool(args.get("merge_dates")),
             )
 
         if func_name == "yongyou_download_images":
             return self._tool_yongyou_download_images(
                 args.get("start_date", ""),
                 args.get("end_date", ""),
-                args.get("username", ""),
-                args.get("password", ""),
-                args.get("output_dir") or None,
+                output_dir=args.get("output_dir") or None,
             )
 
         return {"error": f"未知工具: {func_name}"}
 
     def _tool_get_daily_stats(self, date_str: str) -> Dict[str, Any]:
+        self._sync_packing_client_creds()
         try:
             stats = self.fetcher.get_daily_stats(date_str)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("获取统计数据失败: %s", e)
             return {"error": f"数据获取失败: {e}"}
@@ -1291,8 +1666,11 @@ class SteelCoilAgent:
     def _tool_get_date_range_stats(
         self, start_date: str, end_date: str
     ) -> Any:
+        self._sync_packing_client_creds()
         try:
             stats_list = self.fetcher.get_date_range_stats(start_date, end_date)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("获取日期范围统计失败: %s", e)
             return {"error": f"数据获取失败: {e}"}
@@ -1319,19 +1697,30 @@ class SteelCoilAgent:
         return results
 
     def _tool_download_abnormal_images(self, date_str: str) -> Dict[str, Any]:
+        self._sync_packing_client_creds()
         try:
             result = self.fetcher.download_abnormal_images(date_str)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("下载异常图片失败: %s", e)
             return {"error": f"下载失败: {e}"}
+        if isinstance(result, dict) and result.get("path") and not result.get("output_dir"):
+            result = dict(result)
+            result["output_dir"] = result["path"]
         return result
 
     # ------------------------------------------------------------------
     #  废钢工具实现
     # ------------------------------------------------------------------
     def _tool_scrap_daily(self, date_str: str) -> Dict[str, Any]:
+        self._sync_scrap_client_creds()
         try:
             stats = self.scrap_client.build_daily_stats(date_str)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as e:
+            raise CredentialAuthError(SAIDI_BINXIN, str(e)) from e
         except Exception as e:
             logger.error("废钢日统计失败 %s: %s", date_str, e)
             return {"error": f"废钢数据获取失败: {e}"}
@@ -1357,8 +1746,13 @@ class SteelCoilAgent:
     def _tool_scrap_range(
         self, start_date: str, end_date: str
     ) -> Dict[str, Any]:
+        self._sync_scrap_client_creds()
         try:
             stats_list = self.scrap_client.build_range_stats(start_date, end_date)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as e:
+            raise CredentialAuthError(SAIDI_BINXIN, str(e)) from e
         except Exception as e:
             logger.error("废钢范围统计失败 %s~%s: %s", start_date, end_date, e)
             return {"error": f"废钢数据获取失败: {e}"}
@@ -1399,8 +1793,13 @@ class SteelCoilAgent:
     ) -> Dict[str, Any]:
         from agent.scrap.excel_writer import write_stats_xlsx
 
+        self._sync_scrap_client_creds()
         try:
             stats_list = self.scrap_client.build_range_stats(start_date, end_date)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as e:
+            raise CredentialAuthError(SAIDI_BINXIN, str(e)) from e
         except Exception as e:
             logger.error("废钢导出取数失败: %s", e)
             return {"error": f"废钢数据获取失败: {e}"}
@@ -1460,6 +1859,7 @@ class SteelCoilAgent:
 
         return {
             "xlsx_path": str(xlsx_path),
+            "output_dir": str(out_root),
             "downloaded_images": image_report,
             "total_images": total_imgs,
             "summary_text": "\n\n---\n\n".join(summary_blocks),
@@ -1473,8 +1873,13 @@ class SteelCoilAgent:
         """
         from agent.scrap.ppt_writer import PPTGenerationError, write_stats_pptx
 
+        self._sync_scrap_client_creds()
         try:
             stats_list = self.scrap_client.build_range_stats(start_date, end_date)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as e:
+            raise CredentialAuthError(SAIDI_BINXIN, str(e)) from e
         except Exception as e:
             logger.error("镔鑫 PPT 取数失败: %s", e)
             return {"error": f"镔鑫废钢数据获取失败: {e}"}
@@ -1531,8 +1936,13 @@ class SteelCoilAgent:
         from agent.scrap.calculator import calc_weekly_type_stats
         from agent.scrap.excel_writer import write_weekly_type_xlsx
 
+        self._sync_scrap_client_creds()
         try:
             stats_list = self.scrap_client.build_range_stats(start_date, end_date)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as e:
+            raise CredentialAuthError(SAIDI_BINXIN, str(e)) from e
         except Exception as e:
             logger.error("废钢周报料型统计取数失败: %s", e)
             return {"error": f"废钢数据获取失败: {e}"}
@@ -1577,12 +1987,144 @@ class SteelCoilAgent:
             "weekly_summary_text": summary,
         }
 
+    def _tool_scrap_inlet_outlet(
+        self,
+        start_date: str,
+        end_date: str,
+        username: str = "",
+        password: str = "",
+        saidi_employee_id: str = "",
+        saidi_password: str = "",
+    ) -> Dict[str, Any]:
+        from agent.scrap.client import ScrapClient
+        from agent.scrap.inlet_outlet import (
+            build_tables,
+            source_from_truck,
+            summary_text,
+            write_workbook,
+        )
+        from agent.scrap.weekly_txt import write_weekly_txt
+        from agent.yongyou.auth import YongyouAuthError
+        from agent.yongyou.grade_lookup import attach_yongyou, collect_grade_hits
+
+        start = (start_date or "").strip()
+        end = (end_date or "").strip() or start
+        if not start:
+            return {"error": "请给出开始日期，格式 YYYY-MM-DD"}
+        try:
+            if date.fromisoformat(end) < date.fromisoformat(start):
+                return {"error": f"结束日期 {end} 不能早于开始日期 {start}"}
+        except ValueError:
+            return {"error": f"日期格式错误，请使用 YYYY-MM-DD（当前：{start} ~ {end}）"}
+
+        saidi_rec = credential_store.get_effective(SAIDI_BINXIN)
+        use_id = (saidi_employee_id or "").strip() or (saidi_rec.username if saidi_rec else "")
+        use_pw = (saidi_password or "").strip() or (saidi_rec.password if saidi_rec else "")
+        if not use_id or not use_pw:
+            raise CredentialAuthError(
+                SAIDI_BINXIN,
+                "未配置赛迪废钢系统账号密码，请在登录弹窗中输入。",
+            )
+
+        yy_rec = credential_store.get_effective(YONGYOU_BINXIN)
+        yy_user = (username or "").strip() or (yy_rec.username if yy_rec else "")
+        yy_pass = (password or "").strip() or (yy_rec.password if yy_rec else "")
+        if not yy_user or not yy_pass:
+            raise CredentialAuthError(
+                YONGYOU_BINXIN,
+                "未配置用友智能判级系统账号密码，请在登录弹窗中输入。",
+            )
+
+        owned_client = ScrapClient(employee_id=use_id, password=use_pw)
+        try:
+            stats_list = owned_client.build_range_stats(start, end)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except ScrapAuthError as exc:
+            raise CredentialAuthError(SAIDI_BINXIN, str(exc)) from exc
+        except Exception as exc:
+            logger.error("废钢检判统计表取数失败: %s", exc)
+            return {"error": f"赛迪废钢数据获取失败: {exc}"}
+        finally:
+            owned_client.close()
+
+        sources = [
+            source_from_truck(truck)
+            for day in stats_list
+            for truck in day.trucks
+        ]
+        if not sources:
+            return {"error": f"{start} ~ {end} 没有赛迪检判车次"}
+
+        check_cancelled()
+        notes: list[str] = []
+        try:
+            failed_days: list[str] = []
+            hits = collect_grade_hits(yy_user, yy_pass, start, end, failed_days=failed_days)
+            if failed_days:
+                notes.append(
+                    f"用友取数失败日期：{'、'.join(failed_days)}。"
+                    "当前用友指标仅基于成功获取并匹配的车辆计算。"
+                )
+            if hits:
+                notes.extend(attach_yongyou(sources, hits))
+            else:
+                notes.append(
+                    f"用友已登录，但 {start}～{end} 未取到任何车次，用友列留空。"
+                )
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except YongyouAuthError as exc:
+            raise CredentialAuthError(YONGYOU_BINXIN, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("用友料型查询失败")
+            notes.append(f"用友查询失败：{exc}。用友列留空。")
+
+        built = build_tables(sources, start_date=start, end_date=end)
+        if start == end:
+            out_root = Path("downloads/scrap") / start
+            filename = f"镔鑫料型_inlet_outlet_{start}.xlsx"
+        else:
+            out_root = Path("downloads/scrap") / f"{start}_{end}"
+            filename = f"镔鑫料型_inlet_outlet_{start}_{end}.xlsx"
+        path = out_root / filename
+        try:
+            path = write_workbook(built, path)
+        except Exception as exc:
+            logger.exception("废钢检判统计表写入失败")
+            return {"error": f"统计表生成失败: {exc}"}
+        txt_path = out_root / "周报.txt"
+        try:
+            write_weekly_txt(sources, start, end, txt_path)
+        except PermissionError:
+            txt_path = out_root / "周报_新.txt"
+            write_weekly_txt(sources, start, end, txt_path)
+        except Exception as exc:
+            logger.exception("周报 txt 写入失败")
+            return {"error": f"周报生成失败: {exc}"}
+        built.notes = notes
+        text = summary_text(built, path, weekly_txt_path=txt_path)
+        return {
+            "site": "镔鑫钢铁",
+            "xlsx_path": str(path),
+            "txt_path": str(txt_path),
+            "output_dir": str(out_root),
+            "summary_text": text,
+            "date_range": start if start == end else f"{start} ～ {end}",
+            "inlet_trucks": len(built.inlet_rows),
+            "dropped_medium": built.dropped_medium,
+            "dropped_misc": built.dropped_misc,
+        }
+
     # ------------------------------------------------------------------
     #  盛隆废钢工具实现
     # ------------------------------------------------------------------
     def _tool_shenglong_daily(self, date_str: str) -> Dict[str, Any]:
+        self._sync_shenglong_client_creds()
         try:
             stats = self.shenglong_client.build_daily_stats(date_str)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("盛隆废钢日统计失败 %s: %s", date_str, e)
             return {"error": f"盛隆废钢数据获取失败: {e}"}
@@ -1606,10 +2148,13 @@ class SteelCoilAgent:
     def _tool_shenglong_range(
         self, start_date: str, end_date: str
     ) -> Dict[str, Any]:
+        self._sync_shenglong_client_creds()
         try:
             stats_list = self.shenglong_client.build_range_stats(
                 start_date, end_date
             )
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error(
                 "盛隆废钢范围统计失败 %s~%s: %s", start_date, end_date, e
@@ -1661,10 +2206,13 @@ class SteelCoilAgent:
         from agent.shenglong.calculator import aggregate_period
         from agent.shenglong.excel_writer import write_stats_xlsx
 
+        self._sync_shenglong_client_creds()
         try:
             stats_list = self.shenglong_client.build_range_stats(
                 start_date, end_date
             )
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("盛隆废钢导出取数失败: %s", e)
             return {"error": f"盛隆废钢数据获取失败: {e}"}
@@ -1708,6 +2256,8 @@ class SteelCoilAgent:
                     f"{pr:.2f}%" if pr is not None else "N/A",
                     f"{pc:.2f}%" if pc is not None else "N/A",
                 )
+            except (CredentialAuthError, TaskCancelled):
+                raise
             except Exception as e:
                 logger.warning("上周期对比数据获取失败（仅影响 F/G 列）: %s", e)
 
@@ -1785,6 +2335,8 @@ class SteelCoilAgent:
         if not cycles_input:
             return {"error": "cycles 为空，至少需要 1 个周期"}
 
+        self._sync_shenglong_client_creds()
+
         # ---- 1. 解析 effective cycles ----
         # 新结构：cycles=[{ranges:[{start_date,end_date}, ...]}, ...]
         # 旧结构：cycles=[{start_date,end_date,merge_with_next?}, ...]
@@ -1821,6 +2373,8 @@ class SteelCoilAgent:
                 ed = seg["end_date"]
                 try:
                     stats_list = self.shenglong_client.build_range_stats(sd, ed)
+                except (CredentialAuthError, TaskCancelled):
+                    raise
                 except Exception as e:
                     logger.error("盛隆主表取数失败 %s~%s: %s", sd, ed, e)
                     return {"error": f"段 {sd}~{ed} 数据获取失败: {e}"}
@@ -1902,13 +2456,29 @@ class SteelCoilAgent:
             "metric_label": metric_label,
             "cycles": cycle_briefs,
             "note": (
-                f"已生成包含 {len(cycles_data)} 个有效周期的盛隆主表{merge_hint}："
-                f"识别率口径为「{metric_label}」；"
-                f"Sheet1 含 {len(cycles_data)} 个 14 行块；"
-                "Sheet2 为「累计统计」总览和 Tol 合计；"
-                "Sheet3 每周期一段；Sheet1 仍保留「累计准确率/符合率」列（首期累计到当期）。"
+                f"主表共 {len(cycles_data)} 个统计周期{merge_hint}，识别准确率按「{metric_label}」计算。"
+                "表格第 1 页：每个周期的准确率，以及从第 1 期累计到当期的准确率；"
+                "第 2 页：所有周期合起来的总览；第 3 页：各周期明细。"
             ),
         }
+
+    def _tool_output_dir(self, output_dir: Optional[str], site: str) -> str:
+        explicit = str(output_dir or "").strip()
+        if explicit:
+            return explicit
+        scoped = self._runtime_value(f"{site}_output_dir")
+        if scoped:
+            return scoped
+        if self._runtime_value("output_dir"):
+            return self._runtime_value("output_dir")
+        legacy_defaults = {
+            "shenglong": self._default_shenglong_output_dir,
+            "yongfeng": self._default_yongfeng_output_dir
+            or self._default_shenglong_output_dir,
+            "binxin": self._default_binxin_output_dir
+            or self._default_shenglong_output_dir,
+        }
+        return str(legacy_defaults.get(site) or "").strip()
 
     def _tool_download_shenglong_images(
         self,
@@ -1918,7 +2488,7 @@ class SteelCoilAgent:
         dates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """从 3000 业务系统下载智能判级原图，立刻写到本地路径。"""
-        dest = (output_dir or self._default_shenglong_output_dir or "").strip()
+        dest = self._tool_output_dir(output_dir, "shenglong")
         if not dest:
             return {
                 "summary_text": (
@@ -1937,25 +2507,26 @@ class SteelCoilAgent:
                 output_dir=dest,
                 dates=dates,
             )
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:
             logger.error("盛隆检判原图下载失败: %s", exc)
             return {"summary_text": f"❌ 下载失败: {exc}"}
 
         zips = result.get("zip_files") or []
-        zip_lines = "\n".join(f"- {p}" for p in zips) if zips else "- （本区间没有可打包的原图）"
+        zip_lines = "\n".join(f"- {p}" for p in zips) if zips else "- （这几天没有可打包的照片）"
         date_label = "、".join(result.get("dates") or dates or [start_date, end_date])
         scp_text = result.get("scp_report") or ""
         text = (
-            f"✅ 盛隆检判原图已直接写入本地（3000 业务系统，不走 MinIO）\n"
-            f"日期：{date_label}\n"
-            f"目录：{result.get('output_dir')}\n"
-            f"新下载 {result.get('success', 0)} 张，跳过已有 {result.get('skipped_existing', 0)} 张，"
-            f"失败 {result.get('failed', 0)} 张\n"
-            f"进度日志：{result.get('output_dir')}/download_progress.log\n"
-            f"实例/边缘分割包：\n{zip_lines}\n"
+            f"✅ 盛隆检判照片已下载（{date_label}）\n"
+            f"- 保存位置：{result.get('output_dir')}（按日期 → 车次分文件夹）\n"
+            f"- 本次新下载 {result.get('success', 0)} 张，"
+            f"之前已有而跳过 {result.get('skipped_existing', 0)} 张，"
+            f"下载失败 {result.get('failed', 0)} 张\n"
+            f"- 已自动生成分割训练包：\n{zip_lines}\n"
             f"{scp_text}\n"
-            f"「废钢多标签分类数据集」还没有打。"
-            f"请打开各日期各车次文件夹删掉不合格图，然后发送：确认打包废钢多标签分类数据集"
+            "下一步：打开各车次文件夹，删掉模糊、错拍等不合格的照片，"
+            "然后发送「确认打包废钢多标签分类数据集」，用剩下的照片生成多标签训练包。"
         )
         return {
             "summary_text": text,
@@ -1970,7 +2541,7 @@ class SteelCoilAgent:
         output_dir: str = None,
         dates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        dest = (output_dir or self._default_shenglong_output_dir or "").strip()
+        dest = self._tool_output_dir(output_dir, "shenglong")
         if not dest:
             return {
                 "summary_text": (
@@ -1980,18 +2551,20 @@ class SteelCoilAgent:
             }
         try:
             result = pack_multilabel_from_disk(dest, dates=dates)
+        except TaskCancelled:
+            raise
         except Exception as exc:
             logger.error("多标签打包失败: %s", exc)
             return {"summary_text": f"❌ 打包失败: {exc}"}
 
-        lines = ["✅ 已按人工筛完后的原图打包「废钢多标签分类数据集」"]
+        lines = ["✅ 盛隆多标签训练包已生成（用筛选后剩下的照片）"]
         for day in result.get("days") or []:
             if day.get("skipped"):
-                lines.append(f"- {day.get('date')}: 没有可打包的图，已跳过")
+                lines.append(f"- {day.get('date')}：没有照片，已跳过")
             else:
-                lines.append(f"- {day.get('date')}: {day.get('images')} 张 → {day.get('zip')}")
+                lines.append(f"- {day.get('date')}：{day.get('images')} 张 → {day.get('zip')}")
         if not result.get("zip_files"):
-            lines.append("没有生成任何压缩包。请确认目录里还有车次图片。")
+            lines.append("没有生成压缩包：保存目录里没找到车次照片，请检查路径是否和下载时一致。")
         return {
             "summary_text": "\n".join(lines),
             "output_dir": result.get("output_dir"),
@@ -2006,12 +2579,7 @@ class SteelCoilAgent:
         dates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """从永锋 srape-steel 下载智能判级原图，立刻写到本地路径。"""
-        dest = (
-            output_dir
-            or self._default_yongfeng_output_dir
-            or self._default_shenglong_output_dir
-            or ""
-        ).strip()
+        dest = self._tool_output_dir(output_dir, "yongfeng")
         if not dest:
             return {
                 "summary_text": (
@@ -2030,23 +2598,25 @@ class SteelCoilAgent:
                 output_dir=dest,
                 dates=dates,
             )
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:
             logger.error("永锋检判原图下载失败: %s", exc)
             return {"summary_text": f"❌ 下载失败: {exc}"}
 
         zips = result.get("zip_files") or []
-        zip_lines = "\n".join(f"- {p}" for p in zips) if zips else "- （本区间没有可打包的原图）"
+        zip_lines = "\n".join(f"- {p}" for p in zips) if zips else "- （这几天没有可打包的照片）"
         date_label = "、".join(result.get("dates") or dates or [start_date, end_date])
         scp_text = result.get("scp_report") or ""
         text = (
-            f"✅ 永锋检判原图已直接写入本地（srape-steel，不走盛隆）\n"
-            f"日期：{date_label}\n"
-            f"目录：{result.get('output_dir')}\n"
-            f"新下载 {result.get('success', 0)} 张，跳过已有 {result.get('skipped_existing', 0)} 张，"
-            f"失败 {result.get('failed', 0)} 张\n"
-            f"进度日志：{result.get('output_dir')}/download_progress.log\n"
-            f"废钢分类/杂质数据集，以及按主料型的实例/边缘分割包：\n{zip_lines}\n"
-            f"{scp_text}"
+            f"✅ 永锋检判照片已下载（{date_label}）\n"
+            f"- 保存位置：{result.get('output_dir')}（按日期 → 车次分文件夹）\n"
+            f"- 本次新下载 {result.get('success', 0)} 张，"
+            f"之前已有而跳过 {result.get('skipped_existing', 0)} 张，"
+            f"下载失败 {result.get('failed', 0)} 张\n"
+            f"- 已自动生成训练包（废钢分类、杂质、按料型的分割包）：\n{zip_lines}\n"
+            f"{scp_text}\n"
+            "如需上传到金睛平台，发送「上传 日期 的【永锋】数据集」。"
         )
         return {
             "summary_text": text,
@@ -2062,12 +2632,7 @@ class SteelCoilAgent:
         output_dir: str = None,
     ) -> Dict[str, Any]:
         """把 <保存路径>/<日期>/datasets/ 的 zip 上传到金睛平台永锋数据集。"""
-        dest = (
-            output_dir
-            or self._default_yongfeng_output_dir
-            or self._default_shenglong_output_dir
-            or ""
-        ).strip()
+        dest = self._tool_output_dir(output_dir, "yongfeng")
         if not dest:
             return {
                 "summary_text": (
@@ -2085,6 +2650,8 @@ class SteelCoilAgent:
             }
         try:
             result = upload_yongfeng_zips_for_dates(dest, dates=clean_dates)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:
             logger.error("永锋数据集上传失败: %s", exc)
             return {"summary_text": f"❌ 上传失败: {exc}"}
@@ -2100,7 +2667,10 @@ class SteelCoilAgent:
     def _tool_yongfeng_align_scrap_manual(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """用本地人工检判表对齐永锋视觉质检实绩。"""
         manual_file = str(
-            args.get("manual_file") or self._default_yongfeng_manual_file or ""
+            args.get("manual_file")
+            or self._runtime_value("yongfeng_manual_file")
+            or self._default_yongfeng_manual_file
+            or ""
         ).strip()
         if not manual_file:
             return {
@@ -2112,6 +2682,8 @@ class SteelCoilAgent:
         output = str(args.get("output") or "").strip() or None
         try:
             result = align_yongfeng_scrap_manual(manual_file, output=output)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as exc:
             logger.error("永锋废钢视觉/人工对齐失败: %s", exc)
             return {"summary_text": f"对齐失败: {exc}"}
@@ -2121,14 +2693,36 @@ class SteelCoilAgent:
             "summary": result.get("summary") or {},
         }
 
-    def _tool_yongfeng_export_accuracy_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _attach_yongfeng_upload_note(result: Dict[str, Any], user_message: str) -> Dict[str, Any]:
+        if not isinstance(result, dict) or result.get("error"):
+            return result
+        will_upload = requested_yongfeng_sinter_upload(user_message)
+        result = dict(result)
+        from agent.yongfeng.sheet_sync.config import DOC_URL
+        result["tencent_docs_auto_upload"] = will_upload and bool(DOC_URL)
+        summary = str(result.get("summary_text") or "").rstrip()
+        if will_upload and not DOC_URL:
+            note = "报表已保存在本地。请先配置 YONGFENG_SHEET_ID 并重启应用，再同步腾讯文档。"
+            result["summary_text"] = f"{summary}\n\n{note}" if summary else note
+        elif will_upload:
+            note = "☁️ 腾讯文档同步：系统将在本条回复后自动同步到腾讯文档正式表（同步前自动保存完整备份），无需手动操作。"
+            result["summary_text"] = f"{summary}\n\n{note}" if summary else note
+        elif str(user_message or "").strip():
+            note = "📁 本次指令未包含「并上传」，已仅保存本地 Excel 报表，不自动上传腾讯文档。"
+            result["summary_text"] = f"{summary}\n\n{note}" if summary else note
+        return result
+
+    def _tool_yongfeng_export_accuracy_report(
+        self, args: Dict[str, Any], *, user_message: str = ""
+    ) -> Dict[str, Any]:
         required_fields = ["start_time", "end_time"]
         missing = [name for name in required_fields if not str(args.get(name) or "").strip()]
         if missing:
             return {"error": f"永锋准确率报表参数缺失: {', '.join(missing)}"}
 
         try:
-            return run_yongfeng_report(
+            result = run_yongfeng_report(
                 analysis_base_url=str(settings.yongfeng.analysis_base_url).strip(),
                 visual_1_base_url=str(settings.yongfeng.visual_1_base_url).strip(),
                 visual_2_base_url=str(settings.yongfeng.visual_2_base_url).strip(),
@@ -2141,18 +2735,23 @@ class SteelCoilAgent:
                 output=str(args.get("output") or "").strip() or None,
                 verbose=bool(args.get("verbose", False)),
             )
+            return self._attach_yongfeng_upload_note(result, user_message)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("永锋准确率报表生成失败: %s", e)
             return {"error": f"永锋准确率报表生成失败: {e}"}
 
-    def _tool_yongfeng_export_report(self, args: Dict[str, Any]) -> Dict[str, Any]:
+    def _tool_yongfeng_export_report(
+        self, args: Dict[str, Any], *, user_message: str = ""
+    ) -> Dict[str, Any]:
         required_fields = ["analysis_base_url", "visual_1_base_url", "visual_2_base_url", "start_time", "end_time"]
         missing = [name for name in required_fields if not str(args.get(name) or "").strip()]
         if missing:
             return {"error": f"永锋报表参数缺失: {', '.join(missing)}"}
 
         try:
-            return run_yongfeng_report(
+            result = run_yongfeng_report(
                 analysis_base_url=str(args.get("analysis_base_url")).strip(),
                 visual_1_base_url=str(args.get("visual_1_base_url")).strip(),
                 visual_2_base_url=str(args.get("visual_2_base_url")).strip(),
@@ -2165,83 +2764,173 @@ class SteelCoilAgent:
                 output=str(args.get("output") or "").strip() or None,
                 verbose=bool(args.get("verbose", False)),
             )
+            return self._attach_yongfeng_upload_note(result, user_message)
+        except (CredentialAuthError, TaskCancelled):
+            raise
         except Exception as e:
             logger.error("永锋报表生成失败: %s", e)
             return {"error": f"永锋报表生成失败: {e}"}
 
     def _tool_bxsteel_download_images(
-        self, start_date: str, end_date: str, username: str, password: str,
+        self,
+        start_date: str,
+        end_date: str,
+        username: str = "",
+        password: str = "",
         output_dir: str = None,
+        dates: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        from agent.bxsteel.config import DEFAULT_DOWNLOAD_DIR as BX_DEFAULT_DL_DIR
+
+        dest = self._tool_output_dir(output_dir, "binxin")
+        dest = str(resolve_bxsteel_download_dir(dest or BX_DEFAULT_DL_DIR))
         try:
-            from agent.bxsteel.config import create_settings
-            from agent.bxsteel.pipeline import run as run_bxsteel
-
-            dl_dir = Path(output_dir) if output_dir else None
-            settings_bx = create_settings(
-                username=username.strip(),
-                password=password.strip(),
-                base_url="http://172.31.1.102:8081",
-                download_dir=dl_dir,
-            )
-
-            reports = run_bxsteel(
-                settings=settings_bx,
+            result = download_binxin_images_by_date_range(
                 start_date=start_date,
                 end_date=end_date,
+                output_dir=dest,
+                dates=dates,
+                username=username,
+                password=password,
             )
-
-            lines: list[str] = []
-            lines.append("==================== 汇总 ====================")
-            total_saved = 0
-            total_failed = 0
-            total_skipped_no_manual = 0
-            total_skipped_no_images = 0
-            total_skipped_existing = 0
-            for r in reports:
-                lines.append(
-                    f"{r.date}: 车辆 {r.processed}/{r.total_trucks} 处理，"
-                    f"保存 {r.saved_files} 张，"
-                    f"跳过已有 {r.skipped_existing} 张，"
-                    f"失败 {r.failed_files} 张；"
-                    f"无人工判级 {r.skipped_no_manual}，无原图 {r.skipped_no_images}"
-                )
-                total_saved += r.saved_files
-                total_failed += r.failed_files
-                total_skipped_no_manual += r.skipped_no_manual
-                total_skipped_no_images += r.skipped_no_images
-                total_skipped_existing += r.skipped_existing
-            lines.append("==============================================")
-            lines.append(f"\n图片保存目录: {settings_bx.download_dir}")
-            info = "\n".join(lines)
-
-            return {
-                "site": "镔鑫钢铁",
-                "summary_text": (
-                    f"下载完成！共 {total_saved} 张图片保存成功。\n{info}"
-                ),
-            }
-        except Exception as e:
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except Exception as exc:
             logger.exception("bxsteel download failed")
             return {
                 "site": "镔鑫钢铁",
-                "summary_text": f"下载失败：{e}",
+                "summary_text": f"下载失败：{exc}",
             }
 
+        zips = result.get("zip_files") or []
+        zip_text = "\n".join(f"- {p}" for p in zips) if zips else "- 无"
+        skip_parts = []
+        if result.get("skipped_no_manual"):
+            skip_parts.append(f"{result['skipped_no_manual']} 车还没有人工判级结果")
+        if result.get("skipped_no_images"):
+            skip_parts.append(f"{result['skipped_no_images']} 车没有照片")
+        skip_note = f"（另有 {'、'.join(skip_parts)}，未下载）" if skip_parts else ""
+        return {
+            "site": "镔鑫钢铁",
+            "output_dir": result.get("output_dir") or dest,
+            "zip_files": zips,
+            "summary_text": (
+                "✅ 镔鑫球机照片已下载，并已自动生成分割训练包\n"
+                f"- 保存位置：{result.get('output_dir') or dest}（按日期 → 车次分文件夹）\n"
+                f"- 本次新下载 {result.get('success', 0)} 张，"
+                f"之前已有而跳过 {result.get('skipped_existing', 0)} 张，"
+                f"下载失败 {result.get('failed', 0)} 张{skip_note}\n"
+                f"- 训练包：\n{zip_text}\n\n"
+                "下一步：打开各车次文件夹，删掉模糊、错拍等不合格的照片，再按需要发送以下任一指令重新打包：\n"
+                "- 每天单独打包：`打包目录下全部已筛好的【镔鑫】多标签与分割包`\n"
+                f"- 只打包某天：`打包 {(result.get('dates') or [start_date])[0] or 'YYYY-MM-DD'} 的已筛【镔鑫】多标签与分割包`\n"
+                "- 所有日期合成一套包：`合并打包目录下全部已筛好的【镔鑫】多标签与分割包（日期合并、重废合并为单项）`"
+            ),
+        }
+
+    def _tool_pack_bxsteel_multilabel(
+        self,
+        output_dir: str = None,
+        dates: Optional[List[str]] = None,
+        merge_dates: bool = False,
+    ) -> Dict[str, Any]:
+        from agent.bxsteel.config import DEFAULT_DOWNLOAD_DIR as BX_DEFAULT_DL_DIR
+
+        dest = self._tool_output_dir(output_dir, "binxin")
+        dest = str(resolve_bxsteel_pack_dir(dest or BX_DEFAULT_DL_DIR, dates=dates))
+        try:
+            if merge_dates:
+                result = pack_binxin_merged_from_disk(dest, dates=dates)
+            else:
+                result = pack_binxin_multilabel_from_disk(dest, dates=dates)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            logger.error("镔鑫多标签打包失败: %s", exc)
+            return {"summary_text": f"❌ 打包失败：{exc}"}
+
+        if merge_dates:
+            lines = ["✅ 镔鑫球机照片已合成一套训练包（多天合并，重废1/2/3 合为一类「重废」）"]
+            used_dates = result.get("dates") or []
+            if used_dates and result.get("zip_files"):
+                lines.append(f"- 包含日期：{'、'.join(used_dates)}，共 {result.get('images', 0)} 张")
+                lines.append(f"- 保存位置：{result.get('merged_dir')}")
+                lines.append(f"- 多标签训练包：{Path(result['multilabel_zip']).name}")
+                groups = result.get("groups") or {}
+                if groups:
+                    group_text = "、".join(f"{k}（{v} 张）" for k, v in groups.items())
+                    lines.append(f"- 按料型的分割包：{group_text}")
+                else:
+                    lines.append("- 按料型的分割包：无（照片缺少料型信息）")
+                skipped = result.get("skipped_dates") or []
+                if skipped:
+                    lines.append(f"- 以下日期没有照片，已跳过：{'、'.join(skipped)}")
+                lines.append("原来每天各自的包保持不变。")
+            else:
+                lines.append(
+                    f"没有生成压缩包：`{result.get('output_dir') or dest}` 下没找到按日期存放的车次照片，"
+                    "请检查路径是否和下载时一致。"
+                )
+            return {
+                "summary_text": "\n".join(lines),
+                "output_dir": result.get("merged_dir") or result.get("output_dir"),
+                "zip_files": result.get("zip_files") or [],
+            }
+
+        lines = ["✅ 镔鑫球机训练包已按天重新生成（用筛选后剩下的照片）"]
+        for day in result.get("days") or []:
+            if day.get("skipped"):
+                lines.append(f"- {day.get('date')}：照片已全部删除，跳过（旧包已清理）")
+            else:
+                lines.append(f"- {day.get('date')}（剩 {day.get('images')} 张）：")
+                lines.append(f"  - 多标签训练包：{day.get('zip')}")
+                seg_zips = day.get("seg_zips") or []
+                if seg_zips:
+                    seg_names = "、".join(Path(p).name for p in seg_zips)
+                    lines.append(f"  - 按料型的分割包：{seg_names}")
+                else:
+                    lines.append("  - 按料型的分割包：无（照片缺少料型信息）")
+        if not result.get("zip_files"):
+            lines.append(
+                f"没有生成压缩包：`{result.get('output_dir') or dest}` 下没找到按日期存放的车次照片，"
+                "请检查路径是否和下载时一致。"
+            )
+        return {
+            "summary_text": "\n".join(lines),
+            "output_dir": result.get("output_dir"),
+            "zip_files": result.get("zip_files") or [],
+        }
+
     def _tool_yongyou_download_images(
-        self, start_date: str, end_date: str, username: str, password: str,
+        self,
+        start_date: str,
+        end_date: str,
+        username: str = "",
+        password: str = "",
         output_dir: str = None,
     ) -> Dict[str, Any]:
-        try:
-            from agent.yongyou.config import create_settings, DEFAULT_DOWNLOAD_DIR
-            from agent.yongyou.pipeline import run as run_yongyou
+        from agent.yongyou.auth import YongyouAuthError
+        from agent.yongyou.config import create_settings, DEFAULT_DOWNLOAD_DIR
+        from agent.yongyou.pipeline import run as run_yongyou
 
-            sd = start_date.strip() or (date.today() - timedelta(days=1)).isoformat()
-            ed = end_date.strip() or sd
+        rec = credential_store.get_effective(YONGYOU_BINXIN)
+        use_user = (username or "").strip() or (rec.username if rec else "")
+        use_pass = (password or "").strip() or (rec.password if rec else "")
+        if not use_user or not use_pass:
+            raise CredentialAuthError(
+                YONGYOU_BINXIN,
+                "未配置用友智能判级系统账号密码，请在登录弹窗中输入。",
+            )
+
+        try:
+            sd = (start_date or "").strip() or (date.today() - timedelta(days=1)).isoformat()
+            ed = (end_date or "").strip() or sd
 
             # 按天拆分：一天一个文件夹 + 一天一个 Excel
             d_start = date.fromisoformat(sd)
             d_end = date.fromisoformat(ed)
+            if d_end < d_start:
+                return {"error": f"结束日期 {ed} 不能早于开始日期 {sd}"}
             dates: list[str] = []
             d = d_start
             while d <= d_end:
@@ -2250,13 +2939,15 @@ class SteelCoilAgent:
 
             all_reports: list = []
             excel_paths: list[str] = []
+            display_root = Path(output_dir).expanduser().resolve() if output_dir else DEFAULT_DOWNLOAD_DIR
 
             for day in dates:
-                dl_dir = Path(output_dir) if output_dir else (DEFAULT_DOWNLOAD_DIR / day)
+                check_cancelled()
+                dl_dir = Path(output_dir).expanduser() if output_dir else (DEFAULT_DOWNLOAD_DIR / day)
                 settings_yy = create_settings(
-                    username=username.strip(),
-                    password=password.strip(),
-                    base_url="http://172.26.46.12:8890",
+                    username=use_user,
+                    password=use_pass,
+                    base_url=get_spec(YONGYOU_BINXIN).url,
                     download_dir=dl_dir,
                 )
                 reports = run_yongyou(
@@ -2286,19 +2977,33 @@ class SteelCoilAgent:
                 total_failed += r.failed_files
                 total_skipped_grade += r.skipped_grade
             lines.append("==============================================")
-            lines.append(f"\n图片保存目录: {DEFAULT_DOWNLOAD_DIR}")
+            lines.append(f"\n图片保存目录: {display_root}")
             if excel_paths:
-                lines.append(f"\n统计 Excel:")
+                lines.append("\n统计 Excel:")
                 for p in excel_paths:
                     lines.append(f"  - {p}")
             info = "\n".join(lines)
 
-            return {
+            effective_out_dir = (
+                display_root
+                if (output_dir or len(dates) != 1)
+                else (DEFAULT_DOWNLOAD_DIR / dates[0])
+            )
+            out: Dict[str, Any] = {
                 "site": "用友",
+                "output_dir": str(effective_out_dir),
                 "summary_text": (
                     f"下载完成！共 {total_saved} 张图片保存成功。\n{info}"
                 ),
             }
+            if excel_paths:
+                out["xlsx_path"] = excel_paths[-1]
+                out["xlsx_paths"] = excel_paths
+            return out
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except YongyouAuthError as exc:
+            raise CredentialAuthError(YONGYOU_BINXIN, str(exc)) from exc
         except Exception as e:
             logger.exception("yongyou download failed")
             return {

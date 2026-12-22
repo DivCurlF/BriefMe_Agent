@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -21,6 +22,7 @@ FILE_KINDS = {
     ".pptx": "pptx",
     ".ppt": "pptx",
     ".zip": "zip",
+    ".txt": "txt",
 }
 _history_override = os.getenv("BRIEFME_ARTIFACT_HISTORY_PATH")
 ARTIFACT_HISTORY_PATH = (
@@ -30,6 +32,7 @@ ARTIFACT_HISTORY_PATH = (
 )
 MAX_RUNS = 30
 MAX_ARTIFACTS_PER_RUN = 300
+_HISTORY_LOCK = threading.RLock()
 
 
 def _now_iso() -> str:
@@ -252,7 +255,7 @@ def scan_new_artifacts(run: RunRecord, raw_dir: str | Path) -> None:
         if not path.is_file() or path.name.startswith((".", "~$")):
             continue
         kind = _kind_for_path(path)
-        if kind not in {"xlsx", "pptx", "zip", "image"}:
+        if kind not in {"xlsx", "pptx", "txt", "zip", "image"}:
             continue
         try:
             if path.stat().st_mtime < started:
@@ -284,7 +287,7 @@ def register_artifacts_from_result(
         "date_range": result.get("date_range"),
     }
     metadata = {key: value for key, value in metadata.items() if value}
-    for key in ("xlsx_path", "weekly_xlsx_path", "master_xlsx_path"):
+    for key in ("xlsx_path", "weekly_xlsx_path", "master_xlsx_path", "output_path"):
         if result.get(key):
             register_artifact(
                 run,
@@ -293,6 +296,24 @@ def register_artifacts_from_result(
                 source_tool=tool_name,
                 metadata=metadata,
             )
+    if result.get("txt_path"):
+        register_artifact(
+            run,
+            result["txt_path"],
+            kind="txt",
+            source_tool=tool_name,
+            metadata=metadata,
+        )
+    if result.get("xlsx_paths"):
+        for item in result["xlsx_paths"]:
+            if isinstance(item, (str, Path)):
+                register_artifact(
+                    run,
+                    item,
+                    kind="xlsx",
+                    source_tool=tool_name,
+                    metadata=metadata,
+                )
     if result.get("pptx_path"):
         register_artifact(
             run,
@@ -343,26 +364,58 @@ def finalize_run(run: RunRecord, status: str = "success") -> None:
 
 
 def load_artifact_history() -> List[Dict[str, Any]]:
-    try:
-        payload = json.loads(ARTIFACT_HISTORY_PATH.read_text(encoding="utf-8"))
-        runs = payload.get("runs") if isinstance(payload, dict) else payload
-        return [run for run in runs if isinstance(run, dict)][:MAX_RUNS]
-    except (OSError, ValueError, TypeError):
-        return []
+    with _HISTORY_LOCK:
+        try:
+            payload = json.loads(ARTIFACT_HISTORY_PATH.read_text(encoding="utf-8"))
+            runs = payload.get("runs") if isinstance(payload, dict) else payload
+            return [run for run in runs if isinstance(run, dict)][:MAX_RUNS]
+        except (OSError, ValueError, TypeError):
+            return []
+
+
+def reconcile_stale_running_runs(
+    active_run_ids: Optional[Iterable[str]] = None,
+) -> List[Dict[str, Any]]:
+    """把已不在执行中的残留 running 任务自动收敛为 cancelled，并落盘修复历史文件。"""
+    active = {str(rid) for rid in (active_run_ids or ()) if rid}
+    with _HISTORY_LOCK:
+        runs = load_artifact_history()
+        changed = False
+        now_iso = _now_iso()
+        for run in runs:
+            status = str(run.get("status") or "").lower()
+            run_id = str(run.get("run_id") or "")
+            if status == "running" and run_id not in active:
+                run["status"] = "cancelled"
+                if not run.get("finished_at"):
+                    run["finished_at"] = now_iso
+                changed = True
+        if changed:
+            save_artifact_history(runs)
+        return runs
 
 
 def save_artifact_history(runs: Iterable[Dict[str, Any]]) -> None:
     clean_runs = [run for run in runs if isinstance(run, dict)][:MAX_RUNS]
-    try:
-        ARTIFACT_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = ARTIFACT_HISTORY_PATH.with_suffix(".tmp")
-        temp_path.write_text(
-            json.dumps({"version": 1, "runs": clean_runs}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        temp_path.replace(ARTIFACT_HISTORY_PATH)
-    except (OSError, ValueError, TypeError):
-        return
+    with _HISTORY_LOCK:
+        temp_path: Optional[Path] = None
+        try:
+            ARTIFACT_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = ARTIFACT_HISTORY_PATH.with_name(
+                f"{ARTIFACT_HISTORY_PATH.name}.{uuid.uuid4().hex[:8]}.tmp"
+            )
+            temp_path.write_text(
+                json.dumps({"version": 1, "runs": clean_runs}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temp_path.replace(ARTIFACT_HISTORY_PATH)
+        except (OSError, ValueError, TypeError):
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return
 
 
 def commit_run(session: Dict[str, Any], run: RunRecord) -> None:
@@ -372,12 +425,13 @@ def commit_run(session: Dict[str, Any], run: RunRecord) -> None:
         item for item in session.get("recent_runs", []) if item.get("run_id") != data["run_id"]
     ]
     session["recent_runs"] = [data, *recent][:10]
-    persisted = [
-        item
-        for item in load_artifact_history()
-        if item.get("run_id") != data["run_id"]
-    ]
-    save_artifact_history([data, *persisted])
+    with _HISTORY_LOCK:
+        persisted = [
+            item
+            for item in load_artifact_history()
+            if item.get("run_id") != data["run_id"]
+        ]
+        save_artifact_history([data, *persisted])
 
 
 def artifact_files(run: Dict[str, Any], *, limit: Optional[int] = None) -> List[str]:
@@ -394,14 +448,15 @@ def artifact_files_by_kind(
     kinds: Iterable[str],
     *,
     limit: Optional[int] = None,
+    include_missing: bool = False,
 ) -> List[str]:
-    """按产物类型筛选仍存在的文件，保持任务登记顺序。"""
+    """按产物类型筛选文件，保持任务登记顺序。默认仅返回仍存在的文件。"""
     wanted = {str(kind).lower() for kind in kinds}
     paths = [
         item["path"]
         for item in run.get("artifacts", [])
         if str(item.get("kind") or "").lower() in wanted
-        and Path(item.get("path", "")).is_file()
+        and (include_missing or Path(item.get("path", "")).is_file())
     ]
     return paths[:limit] if limit else paths
 

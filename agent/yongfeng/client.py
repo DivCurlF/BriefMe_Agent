@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
@@ -12,6 +12,13 @@ from urllib.parse import parse_qs, urlparse
 import requests
 from openpyxl import load_workbook
 
+from agent.credentials import (
+    YONGFENG_SINTER_ANALYSIS,
+    YONGFENG_SINTER_VISUAL,
+    CredentialAuthError,
+    credential_store,
+)
+from agent.task_control import TaskCancelled, check_cancelled
 from .dict import BINS, MATERIAL_LABEL
 from config.settings import settings
 
@@ -109,10 +116,16 @@ def _build_headers(base_url: str, cookie: Optional[str] = None, token: Optional[
 
 def _request(method: str, url: str, headers: Dict[str, str], payload: Dict[str, Any], timeout: int = 30) -> requests.Response:
     method = method.upper()
+    req_timeout = (min(5.0, float(timeout)), float(timeout))
     if method == "GET":
-        resp = requests.get(url, headers=headers, params=payload, timeout=timeout, verify=False)
+        resp = requests.get(url, headers=headers, params=payload, timeout=req_timeout, verify=False)
     else:
-        resp = requests.request(method, url, headers=headers, json=payload, timeout=timeout, verify=False)
+        resp = requests.request(method, url, headers=headers, json=payload, timeout=req_timeout, verify=False)
+    if resp.status_code in (401, 403):
+        raise CredentialAuthError(
+            YONGFENG_SINTER_ANALYSIS,
+            f"烧结矿分析系统请求被拒绝 (HTTP {resp.status_code})，请重新登录",
+        )
     resp.raise_for_status()
     return resp
 
@@ -185,6 +198,32 @@ def _extract_auth_from_response(resp: requests.Response, session: requests.Sessi
     return {"cookie": cookie, "token": token, "satoken": satoken}
 
 
+def _apply_sinter_store(cfg: HttpConfig) -> HttpConfig:
+    rec_a = credential_store.get_effective(YONGFENG_SINTER_ANALYSIS)
+    rec_v = credential_store.get_effective(YONGFENG_SINTER_VISUAL)
+    updates = {}
+    if rec_a is not None:
+        updates["analysis_account"] = rec_a.username
+        updates["analysis_password"] = rec_a.password
+    if rec_v is not None:
+        updates["visual_account"] = rec_v.username
+        updates["visual_password"] = rec_v.password
+    return replace(cfg, **updates) if updates else cfg
+
+
+def _raise_sinter_auth(system_id: str, resp: requests.Response, body: Any) -> None:
+    if resp.status_code in (401, 403):
+        raise CredentialAuthError(
+            system_id,
+            f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
+        )
+    if not isinstance(body, dict):
+        return
+    msg = str(body.get("message") or body.get("msg") or "").strip()
+    if body.get("success") is False or "密码" in msg or "账号或" in msg:
+        raise CredentialAuthError(system_id, msg or "账号或密码错误")
+
+
 def _login_analysis(cfg: HttpConfig) -> Dict[str, str]:
     url = cfg.analysis_base_url.rstrip("/") + ANALYSIS_LOGIN_PATH
     headers = _build_headers(cfg.analysis_base_url, referer_path="/auth/")
@@ -195,28 +234,63 @@ def _login_analysis(cfg: HttpConfig) -> Dict[str, str]:
         "domainNumber": "",
         "password": cfg.analysis_password,
     }
-    session = requests.Session()
-    session.headers.update(headers)
-    session.get(cfg.analysis_base_url.rstrip("/") + "/auth/", timeout=cfg.timeout, verify=False)
-    resp = session.post(url, headers={"Content-Type": "application/x-www-form-urlencoded"}, data=payload, timeout=cfg.timeout, verify=False)
-    resp.raise_for_status()
-    auth = _extract_auth_from_response(resp, session)
+    req_timeout = (min(5.0, float(cfg.timeout)), float(cfg.timeout))
+    with requests.Session() as session:
+        session.headers.update(headers)
+        session.get(cfg.analysis_base_url.rstrip("/") + "/auth/", timeout=req_timeout, verify=False)
+        resp = session.post(url, headers={"Content-Type": "application/x-www-form-urlencoded"}, data=payload, timeout=req_timeout, verify=False)
+        if resp.status_code in (401, 403):
+            raise CredentialAuthError(
+                YONGFENG_SINTER_ANALYSIS,
+                f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
+            )
+        resp.raise_for_status()
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+        _raise_sinter_auth(YONGFENG_SINTER_ANALYSIS, resp, body)
+        auth = _extract_auth_from_response(resp, session)
     logger.info("人工登录完成: cookie=%s token=%s", bool(auth.get("cookie")), bool(auth.get("token")))
     return auth
 
 
 def _login_visual(cfg: HttpConfig, visual_idx: int) -> tuple[requests.Session, Dict[str, str]]:
+    if not str(cfg.visual_account or "").strip() or not str(cfg.visual_password or "").strip():
+        raise CredentialAuthError(
+            YONGFENG_SINTER_VISUAL,
+            "未配置烧结矿视觉账号密码。准确率报表必须登录视觉系统才能取颗粒度数据。",
+        )
     base_url = cfg.visual_1_base_url if visual_idx == 1 else cfg.visual_2_base_url
     login_path = VISUAL_LOGIN_PATH_1 if visual_idx == 1 else VISUAL_LOGIN_PATH_2
     url = base_url.rstrip("/") + login_path
     referer_path = "/furnace-particle-c3/" if visual_idx == 1 else "/furnace-particle/"
     headers = _build_headers(base_url, referer_path=referer_path, x_server_origin="http://127.0.0.1:28861")
+    req_timeout = (min(5.0, float(cfg.timeout)), float(cfg.timeout))
     session = requests.Session()
     session.headers.update(headers)
-    session.get(base_url.rstrip("/") + "/", timeout=cfg.timeout, verify=False)
-    resp = session.get(url, params={"account": cfg.visual_account, "password": cfg.visual_password}, timeout=cfg.timeout, verify=False)
-    resp.raise_for_status()
-    auth = _extract_auth_from_response(resp, session)
+    try:
+        session.get(base_url.rstrip("/") + "/", timeout=req_timeout, verify=False)
+        resp = session.get(url, params={"account": cfg.visual_account, "password": cfg.visual_password}, timeout=req_timeout, verify=False)
+        if resp.status_code in (401, 403):
+            raise CredentialAuthError(
+                YONGFENG_SINTER_VISUAL,
+                f"登录被拒绝 (HTTP {resp.status_code})，请检查账号和密码",
+            )
+        resp.raise_for_status()
+        try:
+            body = resp.json()
+        except Exception:
+            body = None
+        _raise_sinter_auth(YONGFENG_SINTER_VISUAL, resp, body)
+        auth = _extract_auth_from_response(resp, session)
+        satoken = str(auth.get("satoken") or "").strip()
+        if satoken:
+            session.cookies.set("satoken-undergroud", satoken)
+            session.headers["satoken-undergroud"] = satoken
+    except BaseException:
+        session.close()
+        raise
     logger.info("视觉登录完成(%s): cookie=%s token=%s satoken=%s", visual_idx, bool(auth.get("cookie")), bool(auth.get("token")), bool(auth.get("satoken")))
     return session, auth
 
@@ -228,33 +302,55 @@ def fetch_raw_data(
     start_time: str,
     end_time: str,
 ) -> Dict[str, Any]:
+    check_cancelled()
+    cfg = _apply_sinter_store(cfg)
     analysis_login: Dict[str, str] = {}
     visual_login_1: Dict[str, str] = {}
     visual_login_2: Dict[str, str] = {}
     visual_session_1: Optional[requests.Session] = None
     visual_session_2: Optional[requests.Session] = None
     try:
-        analysis_login = _login_analysis(cfg)
-    except Exception as exc:
-        logger.warning("人工登录失败，继续使用配置中已有 cookie/token: %s", exc)
-        analysis_login = {"cookie": cfg.analysis_cookie or "", "token": cfg.analysis_token or ""}
-    try:
-        visual_session_1, visual_login_1 = _login_visual(cfg, 1)
-    except Exception as exc:
-        logger.warning("视觉1登录失败，继续使用配置中已有 cookie: %s", exc)
-        visual_login_1 = {"cookie": cfg.visual_1_cookie or "", "token": "", "satoken": ""}
-        visual_session_1 = None
-    try:
-        visual_session_2, visual_login_2 = _login_visual(cfg, 2)
-    except Exception as exc:
-        logger.warning("视觉2登录失败，继续使用配置中已有 cookie: %s", exc)
-        visual_login_2 = {"cookie": cfg.visual_2_cookie or "", "token": "", "satoken": ""}
-        visual_session_2 = None
+        try:
+            analysis_login = _login_analysis(cfg)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except Exception as exc:
+            logger.warning("人工登录失败，继续使用配置中已有 cookie/token: %s", exc)
+            analysis_login = {"cookie": cfg.analysis_cookie or "", "token": cfg.analysis_token or ""}
+        check_cancelled()
+        try:
+            visual_session_1, visual_login_1 = _login_visual(cfg, 1)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except Exception as exc:
+            logger.warning("视觉1登录失败，继续使用配置中已有 cookie: %s", exc)
+            visual_login_1 = {"cookie": cfg.visual_1_cookie or "", "token": "", "satoken": ""}
+            visual_session_1 = None
+        check_cancelled()
+        try:
+            visual_session_2, visual_login_2 = _login_visual(cfg, 2)
+        except (CredentialAuthError, TaskCancelled):
+            raise
+        except Exception as exc:
+            logger.warning("视觉2登录失败，继续使用配置中已有 cookie: %s", exc)
+            visual_login_2 = {"cookie": cfg.visual_2_cookie or "", "token": "", "satoken": ""}
+            visual_session_2 = None
 
-    manual_1 = _fetch_manual(cfg, mat_code_1, start_time, end_time, auth=analysis_login)
-    manual_2 = _fetch_manual(cfg, mat_code_2, start_time, end_time, auth=analysis_login)
-    visual_1 = _fetch_visual(visual_session_1, cfg.visual_1_base_url, start_time, end_time, cfg.timeout, visual_idx=1, fallback_cookie=visual_login_1.get("cookie") or cfg.visual_1_cookie)
-    visual_2 = _fetch_visual(visual_session_2, cfg.visual_2_base_url, start_time, end_time, cfg.timeout, visual_idx=2, fallback_cookie=visual_login_2.get("cookie") or cfg.visual_2_cookie)
+        check_cancelled()
+        manual_1 = _fetch_manual(cfg, mat_code_1, start_time, end_time, auth=analysis_login)
+        check_cancelled()
+        manual_2 = _fetch_manual(cfg, mat_code_2, start_time, end_time, auth=analysis_login)
+        check_cancelled()
+        visual_1 = _fetch_visual(visual_session_1, cfg.visual_1_base_url, start_time, end_time, cfg.timeout, visual_idx=1, fallback_cookie=visual_login_1.get("cookie") or cfg.visual_1_cookie)
+        check_cancelled()
+        visual_2 = _fetch_visual(visual_session_2, cfg.visual_2_base_url, start_time, end_time, cfg.timeout, visual_idx=2, fallback_cookie=visual_login_2.get("cookie") or cfg.visual_2_cookie)
+    finally:
+        for sess in (visual_session_1, visual_session_2):
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
     return {
         "meta": {
             "startTime": start_time,
@@ -279,6 +375,18 @@ def _fetch_manual(cfg: HttpConfig, mat_code: str, start_time: str, end_time: str
     url = cfg.analysis_query_base_url.rstrip("/") + ANALYSIS_PAGING_PATH
     headers = _build_headers(cfg.analysis_query_base_url, cookie=(auth or {}).get("cookie") or cfg.analysis_cookie, token=(auth or {}).get("token") or cfg.analysis_token, api_code=cfg.api_code, referer_path="/fe-basic/?code=st2&theme=qbee-theme__default&qbee-language=zh&token=Bear%20")
     data = _request_json("POST", url, headers, payload, timeout=cfg.timeout)
+    if isinstance(data, dict):
+        code = str(data.get("code") or "").strip()
+        msg = str(data.get("message") or data.get("msg") or "").strip()
+        if (
+            code in {"401", "403"}
+            or "未登录" in msg
+            or ("登录" in msg and "失效" in msg)
+        ):
+            raise CredentialAuthError(
+                YONGFENG_SINTER_ANALYSIS,
+                msg or "烧结矿分析系统会话已失效，请重新登录",
+            )
     records = (((data.get("data") or {}).get("analysisItemValues") or {}).get("records") or [])
     rows: List[Dict[str, Any]] = []
     for rec in records:
@@ -329,7 +437,9 @@ def _fetch_visual(session: Optional[requests.Session], visual_base_url: str, sta
     rows: List[Dict[str, Any]] = []
     seen = set()
 
+    req_timeout = (min(5.0, float(timeout)), float(timeout))
     while True:
+        check_cancelled()
         payload = {
             "currPage": curr_page,
             "pageSize": page_size,
@@ -340,14 +450,27 @@ def _fetch_visual(session: Optional[requests.Session], visual_base_url: str, sta
         }
         logger.info("视觉查询请求(%s): url=%s payload=%s headers_cookie=%s", visual_idx, query_url, payload, bool(headers.get("Cookie")))
         if session is not None:
-            resp = session.post(query_url, json=payload, timeout=timeout, verify=False)
+            resp = session.post(query_url, json=payload, timeout=req_timeout, verify=False)
         else:
-            resp = requests.post(query_url, headers=headers, json=payload, timeout=timeout, verify=False)
+            resp = requests.post(query_url, headers=headers, json=payload, timeout=req_timeout, verify=False)
         logger.info("视觉查询响应(%s): status=%s content_type=%s len=%s", visual_idx, resp.status_code, resp.headers.get("Content-Type"), len(resp.text or ""))
         preview = (resp.text or "")[:800].replace("\n", " ")
         logger.info("视觉查询响应预览(%s): %s", visual_idx, preview)
+        if resp.status_code in (401, 403):
+            raise CredentialAuthError(
+                YONGFENG_SINTER_VISUAL,
+                f"视觉系统查询被拒绝 (HTTP {resp.status_code})，请重新登录",
+            )
         resp.raise_for_status()
         data = resp.json()
+        if isinstance(data, dict):
+            code = str(data.get("code") or "").strip()
+            msg = str(data.get("message") or data.get("msg") or "").strip()
+            if code in {"401", "403"} or "未登录" in msg or ("登录" in msg and "失效" in msg):
+                raise CredentialAuthError(
+                    YONGFENG_SINTER_VISUAL,
+                    msg or "视觉系统当前会话未登录，无法拉取颗粒度数据",
+                )
         data_obj = data.get("data") if isinstance(data, dict) else None
         if isinstance(data_obj, dict):
             records = data_obj.get("records") or data_obj.get("list") or data_obj.get("rows") or []

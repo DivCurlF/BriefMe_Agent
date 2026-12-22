@@ -11,6 +11,8 @@ from typing import Any, Optional
 import requests
 import urllib3
 
+from agent.credentials import YONGFENG_SCRAP, CredentialAuthError, credential_store
+from agent.task_control import TaskCancelled, check_cancelled
 from config.settings import settings
 from .scrap_models import YongfengRecord
 
@@ -19,8 +21,10 @@ logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 200
 MAX_PAGES = 500
-LOGIN_RETRIES = 3
+LOGIN_RETRIES = 1
 LOGIN_RETRY_DELAY = 1.5
+CONNECT_TIMEOUT_S = 5.0
+READ_TIMEOUT_S = 20.0
 
 
 def _token_from_login(body: dict, cookie_value: str | None) -> str:
@@ -35,8 +39,24 @@ def _token_from_login(body: dict, cookie_value: str | None) -> str:
 
 
 class YongfengScrapClient:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        employee_id: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> None:
+        from dataclasses import replace
+
         cfg = settings.yongfeng_scrap
+        if employee_id is not None or password is not None:
+            cfg = replace(
+                cfg,
+                employee_id=(employee_id if employee_id is not None else cfg.employee_id),
+                password=(password if password is not None else cfg.password),
+            )
+        else:
+            rec = credential_store.get_effective(YONGFENG_SCRAP)
+            if rec is not None:
+                cfg = replace(cfg, employee_id=rec.username, password=rec.password)
         self.cfg = cfg
         self.base_url = cfg.base_url.rstrip("/")
         self.session = requests.Session()
@@ -45,6 +65,13 @@ class YongfengScrapClient:
             "User-Agent": "Mozilla/5.0",
         })
         self.token: str | None = None
+
+    def sync_credentials(self, employee_id: str, password: str) -> None:
+        from dataclasses import replace
+
+        if self.cfg.employee_id != employee_id or self.cfg.password != password:
+            self.cfg = replace(self.cfg, employee_id=employee_id, password=password)
+            self.token = None
 
     def close(self) -> None:
         self.session.close()
@@ -73,19 +100,29 @@ class YongfengScrapClient:
     def login(self) -> None:
         last_err: Exception | None = None
         for attempt in range(1, LOGIN_RETRIES + 1):
+            check_cancelled()
             try:
                 resp = self.session.post(
                     f"{self.base_url}{self.cfg.login_endpoint}",
                     params={"employeeId": self.cfg.employee_id, "password": self.cfg.password},
                     headers={"Content-Type": "application/x-www-form-urlencoded", "Content-Length": "0"},
                     data=b"",
-                    timeout=60,
+                    timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
                     verify=False,
                 )
+                if getattr(resp, "status_code", 200) in (401, 403):
+                    raise CredentialAuthError(
+                        YONGFENG_SCRAP,
+                        f"登录被拒绝 (HTTP {resp.status_code})，请检查工号和密码",
+                    )
                 resp.raise_for_status()
                 body = resp.json()
                 if not (body.get("meta") or {}).get("success"):
-                    raise RuntimeError(f"永锋登录失败: {body}")
+                    meta = body.get("meta") or {}
+                    raise CredentialAuthError(
+                        YONGFENG_SCRAP,
+                        f"登录失败: {meta.get('message')} (code={meta.get('code')})",
+                    )
                 self.token = _token_from_login(
                     body, self._cookie_value(self.cfg.cookie_name)
                 )
@@ -94,6 +131,8 @@ class YongfengScrapClient:
                 self._set_auth_cookie(self.token)
                 logger.info("永锋废钢系统登录成功 token=%s…", self.token[:8])
                 return
+            except (CredentialAuthError, TaskCancelled):
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 logger.warning("永锋登录尝试 %d/%d 失败: %s", attempt, LOGIN_RETRIES, exc)
@@ -112,41 +151,47 @@ class YongfengScrapClient:
         _retried: bool = False,
         **kwargs: Any,
     ) -> dict:
+        check_cancelled()
         if not self.token:
             self.login()
-        try:
-            resp = self.session.request(
-                method,
-                f"{self.base_url}{endpoint}",
-                headers=self._headers(),
-                timeout=60,
-                verify=False,
-                **kwargs,
-            )
-        except requests.RequestException as exc:
+        resp = self.session.request(
+            method,
+            f"{self.base_url}{endpoint}",
+            headers=self._headers(),
+            timeout=(CONNECT_TIMEOUT_S, READ_TIMEOUT_S),
+            verify=False,
+            **kwargs,
+        )
+        if resp.status_code in (401, 403):
             if not _retried:
-                logger.warning("永锋请求中断，重登后重试: %s", exc)
+                logger.warning("永锋 token 失效（HTTP %s），重新登录后重试", resp.status_code)
                 self.login()
                 return self._request_json(method, endpoint, _retried=True, **kwargs)
-            raise
-        if resp.status_code in (401, 403) and not _retried:
-            logger.warning("永锋 token 失效（HTTP %s），重新登录后重试", resp.status_code)
-            self.login()
-            return self._request_json(method, endpoint, _retried=True, **kwargs)
+            raise CredentialAuthError(
+                YONGFENG_SCRAP,
+                f"永锋请求被拒绝 (HTTP {resp.status_code})，登录凭证已失效，请重新登录",
+            )
         resp.raise_for_status()
         body = resp.json()
         meta = body.get("meta") or {}
         if not meta.get("success"):
             code = meta.get("code")
+            code_str = str(code).strip() if code is not None else ""
             msg = str(meta.get("message") or "")
-            if not _retried and (
-                code in (401, 403)
+            auth_expired = (
+                code_str in {"401", "403"}
                 or "未登录" in msg
                 or ("登录" in msg and "失效" in msg)
-            ):
-                logger.warning("永锋 token 疑似失效，重新登录后重试: %s", msg)
-                self.login()
-                return self._request_json(method, endpoint, _retried=True, **kwargs)
+            )
+            if auth_expired:
+                if not _retried:
+                    logger.warning("永锋 token 疑似失效，重新登录后重试: %s", msg)
+                    self.login()
+                    return self._request_json(method, endpoint, _retried=True, **kwargs)
+                raise CredentialAuthError(
+                    YONGFENG_SCRAP,
+                    f"永锋登录凭证已失效：{msg or f'code={code}'}",
+                )
             raise RuntimeError(f"永锋接口失败: {meta.get('message')}")
         return body
 
