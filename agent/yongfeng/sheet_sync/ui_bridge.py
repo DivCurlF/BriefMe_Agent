@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from html import escape
 import threading
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
@@ -167,7 +167,8 @@ def _short_checkpoint_ref(checkpoint) -> str:
     raw = str(checkpoint or "").strip()
     if not raw:
         return ""
-    p = Path(raw)
+    # 审计记录来自 Windows，展示时在任意平台都要识别两种路径分隔符。
+    p = PureWindowsPath(raw)
     if p.name.lower() == "audit.json" and p.parent.name:
         return p.parent.name[:8]
     return p.name[:8]

@@ -759,6 +759,7 @@ def test_concise_chat_summary_no_performance_chart_and_readable_errors():
 
     card = ui.result_card({"path": "downloads/yongfeng/r.xlsx", "report": report}, lambda p: "tok")
     assert "耗时分析" not in card
+    assert ui._short_checkpoint_ref("/tmp/demo/audit.json") == "demo"
     assert "记录编号：demo" in card and r"C:\Users\demo\audit.json" not in card
 
     # 验证 ensure_cell_editable 遇到未加载分片会等待并唤醒，遇到模态遮罩立即报中文原因
