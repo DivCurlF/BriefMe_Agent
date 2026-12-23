@@ -26,7 +26,8 @@ def _load_dotenv(path: Path) -> None:
             os.environ[key] = value
 
 
-_load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+if os.getenv("BRIEFME_SKIP_DOTENV") != "1":
+    _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -71,6 +72,7 @@ class ScrapConfig:
     target_weight_diff_kg: float = 100.0
     target_weight_ratio_lower: float = 0.5
     target_weight_ratio_upper: float = 1.5
+    sheet_id: str = _env("BINXIN_SCRAP_SHEET_ID").strip()
 
 
 @dataclass
@@ -144,6 +146,13 @@ class YongfengDatasetUploadConfig:
     )
     impurity_dataset_id: int = int(
         _env("YONGFENG_UPLOAD_IMPURITY_ID", "28392")
+    )
+    # 2026-12 新增「轻薄料」数据集；平台按名称可搜到，但固定 id 更稳。
+    light_dataset_name: str = _env(
+        "YONGFENG_UPLOAD_LIGHT_NAME", "永锋-轻薄料"
+    )
+    light_dataset_id: int = int(
+        _env("YONGFENG_UPLOAD_LIGHT_ID", "28842")
     )
     login_timeout: float = 15.0
     request_timeout: float = 30.0

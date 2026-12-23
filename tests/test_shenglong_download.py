@@ -260,7 +260,7 @@ def test_parse_requested_dates_single_range_and_list():
 
 def test_parse_save_path():
     assert _parse_save_path("保存地址：/Users/me/Desktop/盛隆图像") == "/Users/me/Desktop/盛隆图像"
-    assert _parse_save_path("~/Desktop/foo").endswith("Desktop/foo")
+    assert _parse_save_path("~/Desktop/foo").endswith(("Desktop/foo", "Desktop\\foo"))
     assert _parse_save_path("相对目录") == ""
     print("parse path OK")
 

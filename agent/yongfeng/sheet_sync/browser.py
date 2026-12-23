@@ -195,12 +195,13 @@ def open_tencent_docs_page(
     url: str = DOC_URL,
     *,
     profile_dir: Optional[Path] = None,
+    validate_url: Callable[[str], str] = validate_doc_url,
     headless: bool = False,
     login_timeout_s: float = 180.0,
     on_login_wait: Optional[Callable[[str], None]] = None,
 ) -> Iterator[Any]:
     """打开白名单校验通过的腾讯文档页面，返回已就绪的 Playwright Page。"""
-    doc_id = validate_doc_url(url)
+    doc_id = validate_url(url)
     target_profile = Path(profile_dir) if profile_dir is not None else get_profile_dir()
     if target_profile.resolve().is_relative_to(Path(__file__).resolve().parents[3]):
         raise ValueError("浏览器会话目录不得位于项目内")
@@ -216,19 +217,21 @@ def open_tencent_docs_page(
                 accept_downloads=True,
             )
             try:
-                try:
-                    context.grant_permissions(
-                        ["clipboard-read", "clipboard-write"],
-                        origin="https://docs.qq.com",
-                    )
-                except Exception as exc:
-                    logger.warning("授予 docs.qq.com 剪贴板权限失败（将继续尝试）: %s", exc)
+                if validate_url is validate_doc_url:
+                    try:
+                        context.grant_permissions(
+                            ["clipboard-read", "clipboard-write"],
+                            origin="https://docs.qq.com",
+                        )
+                    except Exception as exc:
+                        logger.warning("授予 docs.qq.com 剪贴板权限失败（将继续尝试）: %s", exc)
 
                 def guard_sheet_navigation(route):
                     request = route.request
                     if request.is_navigation_request() and "/sheet/" in request.url:
                         try:
-                            validate_doc_url(request.url)
+                            if validate_url(request.url) != doc_id:
+                                raise ValueError("文档已切换")
                         except ValueError:
                             route.abort()
                             return
@@ -246,7 +249,8 @@ def open_tencent_docs_page(
                     timeout_s=login_timeout_s,
                     on_login_wait=on_login_wait,
                 )
-                validate_doc_url(page.url)
+                if validate_url(page.url) != doc_id:
+                    raise ValueError("文档已切换")
                 yield page
             finally:
                 context.close()

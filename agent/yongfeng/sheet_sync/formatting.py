@@ -14,9 +14,9 @@ def current_selection(page):
         timeout=3000).strip().replace("$", "").upper()
 
 
-def submit_address(page, ref):
+def submit_address(page, ref, *, validate_url=validate_doc_url):
     """等焦点离开输入框并连续两帧稳定，返回实际选区（越界时仍为原地址）。"""
-    validate_doc_url(page.url)
+    validate_url(page.url)
     reader.require_unblocked(page)
     box = page.locator("input.bar-label").first
     try:
@@ -41,7 +41,7 @@ def submit_address(page, ref):
         selected = handle.json_value().replace("$", "").upper()
     finally:
         handle.dispose()
-    validate_doc_url(page.url)
+    validate_url(page.url)
     return selected
 
 

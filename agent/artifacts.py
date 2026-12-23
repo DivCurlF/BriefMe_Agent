@@ -74,6 +74,7 @@ class RunRecord:
     log_path: Optional[str] = None
     steps: List[Dict[str, str]] = field(default_factory=list)
     artifacts: List[ArtifactRecord] = field(default_factory=list)
+    upload_blocked_reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -99,6 +100,7 @@ def run_from_dict(data: Dict[str, Any]) -> RunRecord:
         log_path=data.get("log_path"),
         steps=list(data.get("steps") or []),
         artifacts=artifacts,
+        upload_blocked_reason=str(data.get("upload_blocked_reason") or ""),
     )
 
 
@@ -275,6 +277,8 @@ def register_artifacts_from_result(
     """从工具结果中提取明确的产物路径。"""
     if not isinstance(result, dict):
         return
+    if tool_name == "scrap_inlet_outlet" and result.get("upload_blocked_reason"):
+        run.upload_blocked_reason = str(result["upload_blocked_reason"])
     if output_dir:
         add_output_dir(run, output_dir)
     raw_output_dir = result.get("output_dir")
@@ -289,20 +293,26 @@ def register_artifacts_from_result(
     metadata = {key: value for key, value in metadata.items() if value}
     for key in ("xlsx_path", "weekly_xlsx_path", "master_xlsx_path", "output_path"):
         if result.get(key):
+            item_meta = dict(metadata)
+            if key == "xlsx_path" and result.get("xlsx_sha256"):
+                item_meta["sha256"] = str(result["xlsx_sha256"])
             register_artifact(
                 run,
                 result[key],
                 kind="xlsx",
                 source_tool=tool_name,
-                metadata=metadata,
+                metadata=item_meta,
             )
     if result.get("txt_path"):
+        txt_meta = dict(metadata)
+        if result.get("txt_sha256"):
+            txt_meta["sha256"] = str(result["txt_sha256"])
         register_artifact(
             run,
             result["txt_path"],
             kind="txt",
             source_tool=tool_name,
-            metadata=metadata,
+            metadata=txt_meta,
         )
     if result.get("xlsx_paths"):
         for item in result["xlsx_paths"]:

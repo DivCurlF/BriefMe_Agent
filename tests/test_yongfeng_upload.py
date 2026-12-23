@@ -29,6 +29,7 @@ from agent.yongfeng.scrap_uploader import (
     upload_zips_for_dates,
     parse_zip_prefix,
     plan_day_zips,
+    _fixed_dataset_id,
 )
 from config.settings import settings
 
@@ -58,6 +59,8 @@ def test_parse_zip_prefix():
     assert parse_zip_prefix("统料Ⅱ_实例分割数据集.zip") == "统料2"
     assert parse_zip_prefix("重废Ⅲ_实例分割数据集.zip") == "重废3"
     assert parse_zip_prefix("平均料型_实例分割数据集.zip") == "平均料型"
+    assert parse_zip_prefix("轻薄料_实例分割数据集.zip") == "轻薄料"
+    assert parse_zip_prefix("轻薄料_边缘分割数据集.zip") == "轻薄料"
     assert parse_zip_prefix("别的文件.zip") is None
     assert parse_zip_prefix("车次图片.zip") is None
     print("parse_zip_prefix OK")
@@ -149,10 +152,30 @@ class _FakeClient(AthenaClient):
         self.calls: List[str] = []
         self.job_payload: Dict[str, Any] = {}
         self.put_args: tuple = ()
+        # 固定 id 入口的详情回放；测试可改写以模拟「id 改指到别的数据集」
+        self.dataset_details: Dict[int, Dict[str, Any]] = {
+            int(self.cfg.impurity_dataset_id): {
+                "id": int(self.cfg.impurity_dataset_id),
+                "name": self.cfg.impurity_dataset_name,
+                "namespace": self.cfg.namespace,
+            },
+            int(self.cfg.light_dataset_id): {
+                "id": int(self.cfg.light_dataset_id),
+                "name": self.cfg.light_dataset_name,
+                "namespace": self.cfg.namespace,
+            },
+            28424: {"id": 28424, "name": "永锋-重废3", "namespace": self.cfg.namespace},
+            28426: {"id": 28426, "name": "永锋-统料1", "namespace": self.cfg.namespace},
+            28427: {"id": 28427, "name": "永锋-统料2", "namespace": self.cfg.namespace},
+        }
 
     def search_dataset_id(self, dataset_name: str) -> Optional[int]:
         self.calls.append(f"search:{dataset_name}")
         return self.dataset_id
+
+    def get_dataset(self, dataset_id: int) -> Optional[Dict[str, Any]]:
+        self.calls.append(f"dataset:{dataset_id}")
+        return self.dataset_details.get(dataset_id)
 
     def find_running_import_job(self, dataset_id: int) -> Optional[int]:
         self.calls.append(f"busy:{dataset_id}")
@@ -263,6 +286,8 @@ def test_settings_upload_credentials():
     assert cfg.dataset_name_prefix == "永锋-"
     assert cfg.impurity_dataset_name == "永锋废钢杂质分割"
     assert cfg.impurity_dataset_id == 28392
+    assert cfg.light_dataset_name == "永锋-轻薄料"
+    assert cfg.light_dataset_id == 28842
     print("settings upload credentials OK")
 
 
@@ -278,11 +303,86 @@ def test_upload_one_zip_impurity_uses_fixed_id():
         assert item.status == "uploaded"
         assert item.dataset_id == 28392
         assert not any(c.startswith("search:") for c in client.calls)
-        assert client.calls[0] == "busy:28392"
-        assert client.calls[1] == "signature:28392"
-        assert client.calls[2] == "put"
-        assert client.calls[3] == "job:28392:tmp/uploads/datasets/abc123"
+        assert client.calls[0] == "dataset:28392"
+        assert client.calls[1] == "busy:28392"
+        assert client.calls[2] == "signature:28392"
+        assert client.calls[3] == "put"
+        assert client.calls[4] == "job:28392:tmp/uploads/datasets/abc123"
     print("upload_one_zip impurity fixed id OK")
+
+
+def test_upload_one_zip_light_uses_fixed_id():
+    """轻薄料包不走搜名，直接上传到平台固定 dataset id 28842。"""
+    with tempfile.TemporaryDirectory() as td:
+        datasets = Path(td) / "2026-12-07" / "datasets"
+        _mkzip(datasets, "轻薄料_实例分割数据集.zip")
+        _mkzip(datasets, "轻薄料_边缘分割数据集.zip")
+        plans = plan_day_zips(datasets)
+        chosen = [p for p in plans if not p.skip]
+        assert len(chosen) == 1
+        plan = chosen[0]
+        assert plan.zip_path.name == "轻薄料_实例分割数据集.zip"
+        assert plan.dataset_name == "永锋-轻薄料"
+        client = _FakeClient(dataset_id=999, statuses=[2, 3])
+        item = upload_one_zip(plan, client)
+        assert item.status == "uploaded"
+        assert item.dataset_id == 28842
+        assert not any(c.startswith("search:") for c in client.calls)
+        assert client.calls[0] == "dataset:28842"
+        assert client.calls[1] == "busy:28842"
+        assert client.calls[2] == "signature:28842"
+        assert client.calls[3] == "put"
+        assert client.calls[4] == "job:28842:tmp/uploads/datasets/abc123"
+    print("upload_one_zip light fixed id OK")
+
+
+def test_fixed_ids_for_remaining_typed_entries():
+    """重废3 / 统料1 / 统料2 使用用户确认的平台 dataset id。"""
+    assert _fixed_dataset_id("永锋-重废3") == 28424
+    assert _fixed_dataset_id("永锋-统料1") == 28426
+    assert _fixed_dataset_id("永锋-统料2") == 28427
+    with tempfile.TemporaryDirectory() as td:
+        datasets = Path(td) / "2026-12-21" / "datasets"
+        _mkzip(datasets, "重废3_实例分割数据集.zip")
+        plan = [p for p in plan_day_zips(datasets) if not p.skip][0]
+        assert plan.dataset_name == "永锋-重废3"
+        client = _FakeClient(dataset_id=999, statuses=[2, 3])
+        item = upload_one_zip(plan, client)
+        assert item.status == "uploaded"
+        assert item.dataset_id == 28424
+        assert not any(c.startswith("search:") for c in client.calls)
+        assert client.calls[0] == "dataset:28424"
+    print("fixed ids for remaining typed entries OK")
+
+
+def test_upload_one_zip_fixed_id_rejects_wrong_name():
+    """固定 id 被平台改指到别的数据集时，必须停下，不能把图片传错入口。"""
+    with tempfile.TemporaryDirectory() as td:
+        datasets = Path(td) / "2026-12-07" / "datasets"
+        _mkzip(datasets, "轻薄料_实例分割数据集.zip")
+        plan = [p for p in plan_day_zips(datasets) if not p.skip][0]
+        client = _FakeClient(dataset_id=999, statuses=[2, 3])
+        client.dataset_details[28842]["name"] = "永锋-重废1"
+        item = upload_one_zip(plan, client)
+        assert item.status == "failed"
+        assert "28842" in item.message and "永锋-重废1" in item.message
+        assert not any(c.startswith(("put", "job:", "signature:")) for c in client.calls)
+    print("upload_one_zip fixed id name check OK")
+
+
+def test_upload_one_zip_fixed_id_missing_dataset():
+    """固定 id 在平台上查不到时，报错停下，不落任何上传动作。"""
+    with tempfile.TemporaryDirectory() as td:
+        datasets = Path(td) / "d" / "datasets"
+        _mkzip(datasets, IMPURITY_ZIP_NAME)
+        plan = plan_day_zips(datasets)[0]
+        client = _FakeClient(dataset_id=999)
+        client.dataset_details.pop(28392)
+        item = upload_one_zip(plan, client)
+        assert item.status == "failed"
+        assert "不存在" in item.message
+        assert "put" not in client.calls
+    print("upload_one_zip fixed id missing OK")
 
 
 def test_same_dataset_entry_defers_when_stuck():

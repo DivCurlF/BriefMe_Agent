@@ -46,6 +46,7 @@ from agent.credentials import (
 from agent.data_fetcher import VisionAPIClient
 from agent.intent_policy import (
     action_guard,
+    requested_binxin_scrap_upload,
     requested_yongfeng_sinter_upload,
     resolve_scrap_download_images,
 )
@@ -451,6 +452,8 @@ def _build_system_prompt() -> str:
         "  注意：不要额外输出赛迪废钢判级结果，只保留周度料型统计结果表和总结文字。\n\n"
         "=============== 镔鑫废钢检判统计表 + 周报 ===============\n"
         "用户说【废钢检判统计表 / 统计表+周报 / 赛迪用友料型表 / inlet / outlet / 料型进表出表】时，调用 scrap_inlet_outlet。\n"
+        "即使用户要求「生成并上传…废钢检判统计表+周报」，也只调用 scrap_inlet_outlet。"
+        "界面在回复后按本次指令接管腾讯文档双表上传和周报截图。禁止声称已上传成功，禁止索要腾讯文档链接。\n"
         "start_date / end_date 必须用用户指令里的日期范围，不要改成实际有车的最早最晚一天。\n"
         "回复时原样转述 summary_text，并写出 xlsx_path 和 txt_path。不要改数字，不要改走周度料型统计。\n\n"
         "=============== 盛隆多周期主表 ===============\n"
@@ -1574,10 +1577,11 @@ class SteelCoilAgent:
             )
 
         if func_name == "scrap_inlet_outlet":
-            return self._tool_scrap_inlet_outlet(
+            result = self._tool_scrap_inlet_outlet(
                 args.get("start_date", ""),
                 args.get("end_date", ""),
             )
+            return self._attach_binxin_scrap_upload_note(result, user_message)
 
         # =====================================================
         # 盛隆废钢工具分支
@@ -2058,10 +2062,12 @@ class SteelCoilAgent:
 
         check_cancelled()
         notes: list[str] = []
+        blocked_reason = ""
         try:
             failed_days: list[str] = []
             hits = collect_grade_hits(yy_user, yy_pass, start, end, failed_days=failed_days)
             if failed_days:
+                blocked_reason = "用友部分日期取数失败，已保存本地统计表与周报，暂停自动上传以免写入残缺数据。"
                 notes.append(
                     f"用友取数失败日期：{'、'.join(failed_days)}。"
                     "当前用友指标仅基于成功获取并匹配的车辆计算。"
@@ -2078,6 +2084,7 @@ class SteelCoilAgent:
             raise CredentialAuthError(YONGYOU_BINXIN, str(exc)) from exc
         except Exception as exc:
             logger.exception("用友料型查询失败")
+            blocked_reason = "用友取数失败，已保存本地统计表与周报，暂停自动上传以免写入残缺数据。"
             notes.append(f"用友查询失败：{exc}。用友列留空。")
 
         built = build_tables(sources, start_date=start, end_date=end)
@@ -2087,27 +2094,60 @@ class SteelCoilAgent:
         else:
             out_root = Path("downloads/scrap") / f"{start}_{end}"
             filename = f"镔鑫料型_inlet_outlet_{start}_{end}.xlsx"
+        import hashlib
+        from uuid import uuid4
+
         path = out_root / filename
+        out_root.mkdir(parents=True, exist_ok=True)
+        tmp_xlsx = out_root / f".{filename}.{uuid4().hex}.tmp.xlsx"
+        xlsx_sha256 = ""
         try:
-            path = write_workbook(built, path)
+            saved_tmp = write_workbook(built, tmp_xlsx)
+            if saved_tmp.is_file():
+                xlsx_sha256 = hashlib.sha256(saved_tmp.read_bytes()).hexdigest()
+                try:
+                    saved_tmp.replace(path)
+                except PermissionError:
+                    path = path.with_name(f"{path.stem}_新{path.suffix}")
+                    saved_tmp.replace(path)
+            else:
+                path = write_workbook(built, path)
         except Exception as exc:
             logger.exception("废钢检判统计表写入失败")
             return {"error": f"统计表生成失败: {exc}"}
+        finally:
+            tmp_xlsx.unlink(missing_ok=True)
+
         txt_path = out_root / "周报.txt"
+        tmp_txt = out_root / f".周报.{uuid4().hex}.tmp.txt"
+        txt_sha256 = ""
         try:
-            write_weekly_txt(sources, start, end, txt_path)
-        except PermissionError:
-            txt_path = out_root / "周报_新.txt"
-            write_weekly_txt(sources, start, end, txt_path)
+            write_weekly_txt(sources, start, end, tmp_txt)
+            if tmp_txt.is_file():
+                txt_sha256 = hashlib.sha256(tmp_txt.read_bytes()).hexdigest()
+                try:
+                    tmp_txt.replace(txt_path)
+                except PermissionError:
+                    txt_path = out_root / "周报_新.txt"
+                    tmp_txt.replace(txt_path)
+            else:
+                write_weekly_txt(sources, start, end, txt_path)
         except Exception as exc:
             logger.exception("周报 txt 写入失败")
             return {"error": f"周报生成失败: {exc}"}
+        finally:
+            tmp_txt.unlink(missing_ok=True)
         built.notes = notes
         text = summary_text(built, path, weekly_txt_path=txt_path)
         return {
             "site": "镔鑫钢铁",
+            "start_date": start,
+            "end_date": end,
+            **({"upload_blocked_reason": blocked_reason} if blocked_reason else {}),
             "xlsx_path": str(path),
             "txt_path": str(txt_path),
+            **({"xlsx_sha256": xlsx_sha256} if xlsx_sha256 else {}),
+            **({"txt_sha256": txt_sha256} if txt_sha256 else {}),
             "output_dir": str(out_root),
             "summary_text": text,
             "date_range": start if start == end else f"{start} ～ {end}",
@@ -2692,6 +2732,29 @@ class SteelCoilAgent:
             "xlsx_path": result.get("xlsx_path"),
             "summary": result.get("summary") or {},
         }
+
+    @staticmethod
+    def _attach_binxin_scrap_upload_note(result: Dict[str, Any], user_message: str) -> Dict[str, Any]:
+        if not isinstance(result, dict) or result.get("error"):
+            return result
+        from agent.scrap.sheet_sync.config import DOC_ID
+
+        requested = requested_binxin_scrap_upload(user_message)
+        reason = result.get("upload_blocked_reason")
+        result = dict(result, tencent_docs_auto_upload=bool(requested and DOC_ID and not reason))
+        if requested and reason:
+            note = str(reason) if "暂停自动上传" in str(reason) else f"已暂停自动上传：{reason}"
+        elif requested and not DOC_ID:
+            note = "统计表与周报已保存在本地。请配置 BINXIN_SCRAP_SHEET_ID 并重启应用后再同步腾讯文档。"
+        elif requested:
+            note = ("☁️ 腾讯文档同步：系统将在本条回复后自动上传至腾讯文档"
+                    "（每日项目群发送表格 + 10月份统计表格镔鑫格式）并自动截取周报高清图片，无需手动操作。")
+        elif str(user_message or "").strip():
+            note = "📁 本次指令未包含「并上传」，已仅保存本地统计表与周报，不自动上传腾讯文档。"
+        else:
+            return result
+        result["summary_text"] = "\n\n".join(filter(None, [str(result.get("summary_text") or "").rstrip(), note]))
+        return result
 
     @staticmethod
     def _attach_yongfeng_upload_note(result: Dict[str, Any], user_message: str) -> Dict[str, Any]:

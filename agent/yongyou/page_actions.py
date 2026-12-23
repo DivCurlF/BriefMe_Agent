@@ -749,7 +749,7 @@ def _click_first_page(
     else:
         btn.click(force=True)
     wait_spinner_gone(page, timeout=timeout)
-    _wait_table_settled(
+    settled = _wait_table_settled(
         page,
         prev_sig=prev_sig,
         expected_page=1,
@@ -757,7 +757,9 @@ def _click_first_page(
         require_change=False,
         timeout=timeout,
     )
-    return meta
+    if isinstance(meta, dict):
+        return {**meta, "settled": settled}
+    return {"settled": False} if not settled else meta
 
 
 def apply_date_filter(
@@ -822,12 +824,12 @@ def apply_date_filter(
             meta = first_meta
 
     expected_page = 1 if (not isinstance(meta, dict) or (meta.get("total_elements") or 0) > 0) else None
-    _wait_table_settled(
+    settled = _wait_table_settled(
         page,
         prev_sig=prev_sig,
         expected_page=expected_page,
         meta=meta,
-        require_change=False,
+        require_change=(meta is None and bool(prev_sig)),
         timeout=min(timeout, 15.0),
     )
 
@@ -838,8 +840,12 @@ def apply_date_filter(
         )
         if first_meta is not None:
             meta = first_meta
+            if isinstance(first_meta, dict) and "settled" in first_meta:
+                settled = bool(first_meta["settled"])
 
-    return meta
+    if isinstance(meta, dict):
+        return {**meta, "settled": settled}
+    return {"settled": False} if not settled else meta
 
 
 def change_page_size(page: Page, page_size: int = 100):

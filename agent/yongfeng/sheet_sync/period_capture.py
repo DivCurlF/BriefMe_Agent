@@ -166,6 +166,8 @@ def render_table_html_to_png(
     output_path: Path,
     *,
     scale: int = 2,
+    require_scale: bool = False,
+    normalize_dpr: bool = False,
 ) -> Dict[str, Any]:
     """在现有 Edge BrowserContext 中开临时空白页，以高 DPI 渲染表格并输出 PNG。"""
     output_path = Path(output_path)
@@ -174,6 +176,17 @@ def render_table_html_to_png(
     render_page = context.new_page()
     cdp = None
     try:
+        def pixel_ratio():
+            try:
+                val = float(render_page.evaluate("() => window.devicePixelRatio || 1") or 1.0)
+                return val if val > 0 else 1.0
+            except Exception:
+                return 1.0
+
+        # 必须在 set_viewport_size 之前读取系统真实 DPR；
+        # Windows 150% 缩放下 set_viewport_size 会把 JS devicePixelRatio 覆写为 ~1.0，
+        # 但 Chromium 合成器仍按物理 OS DPR 放大 CDP captureScreenshot。
+        native_dpr = pixel_ratio() if (normalize_dpr or require_scale) else 1.0
         render_page.set_viewport_size({"width": 2600, "height": 1800})
         render_page.set_content(style_captured_html(raw_html), wait_until="load")
         tbl = render_page.locator("table").first
@@ -187,10 +200,43 @@ def render_table_html_to_png(
             "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
         )
         box = tbl.bounding_box(timeout=5000) or box
+        compositor_dpr = native_dpr
         captured_via_cdp = False
         if scale > 1 and callable(getattr(context, "new_cdp_session", None)):
             try:
                 cdp = context.new_cdp_session(render_page)
+                if normalize_dpr:
+                    # 实测 CDP 合成器真实缩放倍率：Playwright 默认固定视口会让 JS devicePixelRatio 报告 1.0，
+                    # 但 Windows 高分屏合成器仍按物理 OS DPR（如 1.5x）放大 captureScreenshot。
+                    try:
+                        probe_res = cdp.send(
+                            "Page.captureScreenshot",
+                            {
+                                "format": "png",
+                                "captureBeyondViewport": True,
+                                "clip": {
+                                    "x": 0.0,
+                                    "y": 0.0,
+                                    "width": 100.0,
+                                    "height": 100.0,
+                                    "scale": 1.0,
+                                },
+                            },
+                        )
+                        probe_b64 = probe_res.get("data") if isinstance(probe_res, dict) else None
+                        if probe_b64:
+                            probe_raw = base64.b64decode(probe_b64)
+                            if len(probe_raw) >= 24 and probe_raw[:8] == b"\x89PNG\r\n\x1a\n":
+                                measured = int.from_bytes(probe_raw[16:20], "big") / 100.0
+                                if 0.5 <= measured <= 4.0:
+                                    compositor_dpr = measured
+                    except Exception:
+                        pass
+                clip_scale = (
+                    max(0.5, float(scale) / max(1.0, compositor_dpr))
+                    if normalize_dpr
+                    else float(scale)
+                )
                 res = cdp.send(
                     "Page.captureScreenshot",
                     {
@@ -201,7 +247,7 @@ def render_table_html_to_png(
                             "y": float(box["y"]),
                             "width": float(box["width"]),
                             "height": float(box["height"]),
-                            "scale": float(scale),
+                            "scale": clip_scale,
                         },
                     },
                 )
@@ -212,7 +258,21 @@ def render_table_html_to_png(
             except Exception:
                 captured_via_cdp = False
         if not captured_via_cdp:
+            if require_scale and scale > 1:
+                raise RuntimeError("未能按指定倍率渲染高清截图")
             tbl.screenshot(path=str(tmp_path), animations="disabled")
+        if require_scale:
+            w, h = _png_dimensions(tmp_path)
+            tolerance = 6 if normalize_dpr else 4
+            factors = {float(scale), float(scale) * native_dpr, float(scale) * compositor_dpr}
+            ok = bool(w and h) and any(
+                abs(w - box["width"] * f) <= tolerance and abs(h - box["height"] * f) <= tolerance
+                for f in factors
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"PNG 实际尺寸与表格高清尺寸不符 ({w}x{h} vs {box['width']}x{box['height']} @{scale}x dpr={compositor_dpr})"
+                )
         os.replace(tmp_path, output_path)
         width, height = _png_dimensions(output_path)
         return {

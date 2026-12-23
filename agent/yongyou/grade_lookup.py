@@ -9,7 +9,10 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import date, timedelta
+from hashlib import sha256
 from typing import Optional
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from agent.scrap.inlet_outlet import SourceTruck, display_type
 
@@ -131,6 +134,60 @@ def _dates(start: str, end: str) -> list[str]:
     return days
 
 
+def _install_static_asset_cache(page, cache_dir):
+    def handle(route):
+        try:
+            request = route.request
+            url = urlsplit(request.url)
+            if request.method != "GET" or not url.path.endswith((".js", ".css")):
+                return route.continue_()
+            is_css = url.path.endswith(".css")
+            key = f"{url.scheme}://{url.netloc}{url.path}" + ("?" + url.query if url.query else "")
+            path = cache_dir / sha256(key.encode()).hexdigest()
+            if path.is_file() and (body := path.read_bytes()):
+                mime = "text/css" if is_css else "application/javascript"
+                return route.fulfill(body=body, content_type=mime)
+            response = route.fetch()
+            if response.status == 200 and (body := response.body()):
+                headers = getattr(response, "headers", None)
+                ctype = ""
+                if isinstance(headers, dict):
+                    ctype = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+                media = ctype.split(";", 1)[0].strip()
+                mime_ok = (
+                    media == "text/css"
+                    if is_css
+                    else media in {
+                        "application/javascript",
+                        "text/javascript",
+                        "application/x-javascript",
+                        "application/ecmascript",
+                        "text/ecmascript",
+                    }
+                )
+                probe = body.lstrip(b"\xef\xbb\xbf \t\r\n")[:512].lower()
+                looks_html = (
+                    probe.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<script"))
+                    or b"<html" in probe
+                )
+                if mime_ok and not looks_html:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = cache_dir / f".{uuid4().hex}.tmp"
+                    try:
+                        tmp.write_bytes(body)
+                        tmp.replace(path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+            return route.fulfill(response=response)
+        except Exception:
+            return route.continue_()
+
+    try:
+        page.route("**/imp-ib-iv-igs-fe/**", handle)
+    except Exception:
+        pass
+
+
 def collect_grade_hits(
     username: str, password: str, start: str, end: str,
     *, failed_days: Optional[list[str]] = None,
@@ -154,6 +211,17 @@ def collect_grade_hits(
     )
     hits: list[YongyouHit] = []
     days = _dates(start, end)
+    all_missing = bool(days)
+    incomplete_set: set[str] = set()
+
+    def collect(page, day):
+        try:
+            return _collect_one_day(page, day, incomplete_days=incomplete_set)
+        except TypeError as exc:
+            if "incomplete_days" not in str(exc):
+                raise
+            return _collect_one_day(page, day)
+
     if failed_days is None:
         failed_days = []
     else:
@@ -176,6 +244,7 @@ def collect_grade_hits(
                 context = browser.new_context()
             page = context.new_page()
             page.set_default_timeout(30000)
+            _install_static_asset_cache(page, settings.cache_dir / "yongyou_static")
             # 料型统计只读记录表，不点详情/图片；拦截自动预加载的 /uploadFile/ 大图和标注 JSON，
             # 防止占满浏览器连接池拖慢或阻塞后续日期查询和翻页。
             try:
@@ -215,7 +284,7 @@ def collect_grade_hits(
                     )
                     wait_spinner_gone(page, timeout=20)
                 logger.info("用友料型查询 %s", day)
-                day_hits = _collect_one_day(page, day)
+                day_hits = collect(page, day)
                 if day_hits is None and _is_login_page(page):
                     ensure_record_page_ready(
                         context=context,
@@ -227,16 +296,19 @@ def collect_grade_hits(
                         storage_state_file=STORAGE_STATE_FILE,
                     )
                     wait_spinner_gone(page, timeout=20)
-                    day_hits = _collect_one_day(page, day)
+                    day_hits = collect(page, day)
                 if day_hits is None:
                     logger.error("用友 %s 记录表未加载，跳过当天", day)
                     failed_days.append(day)
                     continue
+                all_missing = False
                 logger.info("用友 %s 取到 %d 条", day, len(day_hits))
                 hits.extend(day_hits)
+                if day in incomplete_set:
+                    failed_days.append(day)
         finally:
             browser.close()
-    if failed_days and len(failed_days) == len(days):
+    if all_missing:
         shown = "、".join(failed_days[:5])
         more = f" 等 {len(failed_days)} 天" if len(failed_days) > 5 else ""
         raise RuntimeError(
@@ -267,7 +339,7 @@ def get_table_rows_safe(page) -> list:
         return []
 
 
-def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
+def _collect_one_day(page, day: str, *, incomplete_days: Optional[set[str]] = None) -> Optional[list[YongyouHit]]:
     from agent.yongyou.page_actions import (
         apply_date_filter,
         get_pagination_info,
@@ -292,9 +364,14 @@ def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
         expected_pages: Optional[int] = (
             meta.get("total_pages") if isinstance(meta, dict) else None
         )
+        settled = meta.get("settled") if isinstance(meta, dict) else None
 
         if expected_total == 0:
             return []
+
+        if settled is False:
+            logger.warning("用友 %s 第 %d 次查询表格未完成刷新，准备重试", day, attempt + 1)
+            continue
 
         wait_for_table(page, timeout=15)
         state = query_result_state(page)
@@ -320,8 +397,7 @@ def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
 
         for page_idx in range(40):
             if not _wait_rows_ready(page, timeout=8.0):
-                if expected_total is not None and raw_count < expected_total:
-                    incomplete = True
+                incomplete = True
                 break
 
             pag = get_pagination_info(page)
@@ -381,7 +457,7 @@ def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
             except TypeError:
                 advanced = go_to_next_page(page)
             if not advanced:
-                if expected_total is not None and raw_count < expected_total:
+                if pag.get("has_next") or (expected_total is not None and raw_count < expected_total):
                     incomplete = True
                 elif (
                     expected_pages is not None
@@ -391,10 +467,12 @@ def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
                     incomplete = True
                 break
             wait_spinner_gone(page, timeout=20)
+        else:
+            incomplete = True
 
         if expected_total is not None and raw_count < expected_total:
             incomplete = True
-        if expected_pages is not None and seen_pages and len(seen_pages) < expected_pages:
+        if expected_pages is not None and (len(seen_pages) if seen_pages else page_idx + 1) < expected_pages:
             incomplete = True
 
         if raw_count > best_raw_count:
@@ -415,6 +493,8 @@ def _collect_one_day(page, day: str) -> Optional[list[YongyouHit]]:
         )
 
     if best_hits is not None:
+        if incomplete_days is not None:
+            incomplete_days.add(day)
         logger.error(
             "用友 %s 重试后仍未确认抓全（保留最佳结果 %d 条），请核对当天用友记录表",
             day,

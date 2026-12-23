@@ -16,17 +16,20 @@ _EXPAND_ERROR = ".expand-row-board .expand-row-error"
 
 
 @speed.timed("capacity")
-def detect_max_physical_row(page, target_sheet, hint_row=100) -> int:
-    reader.activate(page, target_sheet)
-    # 使用 B 列（无历史合并日期单元格）作为探测锚点，避免 A 列合并格把 A100 跳到 A95
-    last = formatting.submit_address(page, "B1")
-    if last != "B1":
+def detect_max_physical_row(page, target_sheet, hint_row=100, *, probe_col="B", grid=None) -> int:
+    if not re.fullmatch("[A-W]", probe_col):
+        raise ValueError("非法探测列")
+    guard = grid or reader
+    submit = (grid or formatting).submit_address
+    guard.activate(page, target_sheet)
+    last = submit(page, f"{probe_col}1")
+    if last != f"{probe_col}1":
         raise RuntimeError("无法确认名称框锚点")
 
     def accepts(n):
         nonlocal last
-        address = f"B{n}"
-        actual = formatting.submit_address(page, address)
+        address = f"{probe_col}{n}"
+        actual = submit(page, address)
         if actual == address:
             last = actual
             return True
@@ -39,7 +42,7 @@ def detect_max_physical_row(page, target_sheet, hint_row=100) -> int:
         raise RuntimeError("工作表无可确认的明细区")
     lo, hi = 3, min(_MAX_ROWS, max(4, hint_row))
     if hi < _MAX_ROWS and accepts(hi) and not accepts(hi + 1) and not accepts(hi + 1):
-        reader.require_active(page, target_sheet)
+        guard.require_active(page, target_sheet)
         return hi
     while accepts(hi):
         lo = hi
@@ -55,7 +58,7 @@ def detect_max_physical_row(page, target_sheet, hint_row=100) -> int:
     # 再确认一次临界拒跳，避免瞬时未响应被误认为越界。
     if lo < _MAX_ROWS and accepts(lo + 1):
         raise RuntimeError("物理行边界不稳定")
-    reader.require_active(page, target_sheet)
+    guard.require_active(page, target_sheet)
     return lo
 
 
@@ -67,14 +70,16 @@ def _has_expand_board(page) -> bool:
         return False
 
 
-def _expand_via_board(page, sheet, bottom, step):
-    reader.require_active(page, sheet)
+def _expand_via_board(page, sheet, bottom, step, probe_col="B", grid=None):
+    guard = grid or reader
+    submit = (grid or formatting).submit_address
+    guard.require_active(page, sheet)
     try:
         page.bring_to_front()
     except Exception:
         pass
-    if formatting.submit_address(page, f"B{bottom}") != f"B{bottom}":
-        raise RuntimeError(f"未能定位至底部行 B{bottom}")
+    if submit(page, f"{probe_col}{bottom}") != f"{probe_col}{bottom}":
+        raise RuntimeError(f"未能定位至底部行 {probe_col}{bottom}")
     button_el = formatting._visible_item(page, _EXPAND_BUTTON)
     input_el = formatting._visible_item(page, _EXPAND_INPUT)
     if button_el is None or input_el is None:
@@ -108,7 +113,7 @@ def _expand_via_board(page, sheet, bottom, step):
         page.keyboard.type(str(step))
     if input_el.input_value(timeout=2000).strip() != str(step):
         raise RuntimeError(f"底部添加行输入框未能写入 {step}")
-    reader.require_active(page, sheet)
+    guard.require_active(page, sheet)
     button_el.click(timeout=3000)
     try:
         err_el = formatting._visible_item(page, _EXPAND_ERROR)
@@ -120,11 +125,11 @@ def _expand_via_board(page, sheet, bottom, step):
         raise
     except Exception:
         pass
-    verify.wait_saved(page, sheet)
-    target_addr = f"B{bottom + step}"
+    (grid or verify).wait_saved(page, sheet)
+    target_addr = f"{probe_col}{bottom + step}"
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if formatting.submit_address(page, target_addr) == target_addr:
+        if submit(page, target_addr) == target_addr:
             return
         time.sleep(0.2)
 
@@ -189,12 +194,16 @@ def _insert_bottom(page, sheet, bottom, step):
 
 
 def ensure_row_capacity(page, target_sheet, required_end_row, *, reserve_rows=100,
-                        max_batch_insert=50, expected_max=None) -> dict:
+                        max_batch_insert=50, expected_max=None, probe_col="B", grid=None,
+                        before_expand=None) -> dict:
     if (not all(type(n) is int for n in (required_end_row, reserve_rows, max_batch_insert))
             or not 1 <= required_end_row <= _MAX_ROWS or reserve_rows < 0
             or not 1 <= max_batch_insert <= 50):
         raise ValueError("扩容参数无效，每批仅可插入 1–50 行")
-    before = current = detect_max_physical_row(page, target_sheet, hint_row=expected_max or 100)
+    def measure(hint):
+        return detect_max_physical_row(page, target_sheet, hint_row=hint, probe_col=probe_col, grid=grid)
+
+    before = current = measure(expected_max or 100)
     if expected_max is not None and current != expected_max:
         raise RuntimeError("扩容前物理行数已变化，请重新预演")
     if current < required_end_row:
@@ -202,15 +211,17 @@ def ensure_row_capacity(page, target_sheet, required_end_row, *, reserve_rows=10
         if goal > _MAX_ROWS:
             raise ValueError("扩容超出工作表行数上限")
         while current < goal:
-            if _has_expand_board(page):
+            if grid is not None or _has_expand_board(page):
                 step = min(max_batch_insert, goal - current)
-                _expand_via_board(page, target_sheet, current, step)
+                if before_expand:
+                    before_expand(current, step)
+                _expand_via_board(page, target_sheet, current, step, probe_col, grid)
             else:
                 if current < 3:
                     raise RuntimeError("未确认明细区域，禁止选择表头扩容")
                 step = min(max_batch_insert, goal - current, current - 2)
                 _insert_bottom(page, target_sheet, current, step)
-            actual = detect_max_physical_row(page, target_sheet, hint_row=current + step)
+            actual = measure(current + step)
             if actual != current + step:
                 raise RuntimeError(f"扩容增长异常，预期 {current + step} 行，实际 {actual} 行，停止操作")
             current = actual

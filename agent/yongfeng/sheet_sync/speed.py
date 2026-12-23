@@ -12,6 +12,8 @@ from uuid import uuid4
 _run = ContextVar("sheet_sync_run", default=None)
 connection = ContextVar("sheet_sync_connection", default=None)
 events = ContextVar("sheet_sync_events", default=None)
+# 只使用事件流的业务无需启用永锋 Run 的快速写入模式。
+_event_phase = ContextVar("sheet_sync_event_phase", default="检查")
 
 
 def active():
@@ -47,7 +49,7 @@ def stage_label(stage, details):
 
 def phase():
     run = _run.get()
-    return run.phase if run else "检查"
+    return run.phase if run else _event_phase.get()
 
 
 def deadline():
@@ -60,6 +62,8 @@ def progress(text, *, stage=None):
         _run.get().switch(stage)
     sink = events.get()
     if sink:
+        if stage and not _run.get():
+            _event_phase.set(stage)
         sink(text, False)
 
 

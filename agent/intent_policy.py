@@ -21,12 +21,12 @@ _CLARIFY = "指令包含执行和排除要求，未自动执行。请明确要�
 def action_guard(message: str, tool_name: str = "") -> str | None:
     """返回拦截提示，None 表示可继续。始终检查原文，不信任模型生成的参数。"""
     text = re.sub(r"\s+", "", str(message or "")).lower()
-    if not re.search(_ACTION, text):
+    if not re.search(_ACTION, text) and not re.search(r"只要本地|只导出本地", text):
         return None
     if _STATUS.search(text):
         return _DENIED
-    # 镔鑫导出可独立关闭错判图，永锋烧结矿报表可独立关闭上传；不能把该例外扩展到独立下载/上传工具。
-    if ("报表" in text or "报告" in text) and re.search(r"生成|导出|出表", text):
+    # 仅允许报表工具独立关闭可选的下载或上传动作。
+    if re.search(r"报表|报告|统计表|周报", text) and re.search(r"生成|导出|出表", text):
         without_images = re.sub(
             r"(?:不要|不用|不需要|无需|别|不)下载(?:错判|判错)(?:渲染)?图(?:片)?", "", text
         )
@@ -35,17 +35,16 @@ def action_guard(message: str, tool_name: str = "") -> str | None:
                 return _DENIED
             text = without_images
         without_upload = re.sub(
-            r"(?:不要|不用|不需要|无需|暂不|别|不)(?:并)?(?:上传|同步)(?:到?腾讯文档|表格|在线表|正式表|测试表)?",
+            r"(?:不要|不用|不需要|无需|暂不|别|不)(?:自动|再|并)?(?:上传|同步)"
+            r"(?:到?腾讯文档|表格|在线表|正式表|测试表)?"
+            r"|(?:只|仅)下载|只导出本地|只要本地",
             "",
             text,
         )
         if without_upload != text:
-            if tool_name and tool_name not in ("yongfeng_export_accuracy_report", "yongfeng_export_report"):
+            if tool_name not in ("", "scrap_inlet_outlet", "yongfeng_export_accuracy_report", "yongfeng_export_report"):
                 return _DENIED
             text = without_upload
-        only_dl = re.sub(r"(?:只|仅)(?:下载|导出)(?:本地)?(?:报表)?[，,。；;]?", "", text)
-        if only_dl != text and without_upload != text:
-            text = only_dl
     if _NEGATED.search(text):
         return _CLARIFY if re.search(_ACTION, _NEGATED.sub("", text)) else _DENIED
     if re.search(r"(?:排除|除了?|不含|不要|跳过)\d{4}-\d{2}-\d{2}", text):
@@ -82,6 +81,28 @@ def resolve_scrap_download_images(user_message: str, supplied_value: Any) -> boo
     if isinstance(supplied_value, str):
         return supplied_value.strip().lower() in {"1", "true", "yes", "y", "是"}
     return bool(supplied_value)
+
+
+def requested_binxin_scrap_upload(message: str) -> bool:
+    """仅按本轮原文授权双表同步，目标以本机 BINXIN_SCRAP_SHEET_ID 白名单为准。"""
+    text = re.sub(r"\s+", "", str(message or "")).lower()
+    if not text or _STATUS.search(text) or _NEGATED.search(text):
+        return False
+    if re.search(
+        r"只下载|仅下载|只要本地|只导出本地"
+        r"|暂缓|先让我确认|等我确认|待确认|等确认|确认后再|确认再(?:上传|同步)|(?:上传|同步)前"
+        r"|(?:只|仅)(?:上传|同步)(?:【?永锋|inlet|outlet|明细|周期|汇总|周报|文案|单表|10月份|每日项目群)"
+        r"|(?:只|仅)(?:上传|同步)(?:到|至)(?!腾讯文档|测试表|测试文档|正式表|在线表|表格)"
+        r"|(?:上传|同步|发|传)(?:到|至)(?:(?:微信|项目|工作)?群|网盘|百度网盘|阿里云盘|飞书|钉钉|企业微信|企微|邮箱|邮件|本地|服务器|ftp|oss|s3)"
+        r"|(?:不|无需|(?<![分识级类])别|只生成|跳过).*(?:上传|同步)"
+        r"|(?:上传|同步).*(?:不要|不用|不需要|无需|取消|停止|跳过)",
+        text,
+    ):
+        return False
+    if (re.search(r"(?:上传|同步)(?:到)?【?永锋", text)
+            and not re.search(r"(?:上传|同步)(?:到)?【?镔鑫|镔鑫】?(?:也|同时)?(?:上传|同步)", text)):
+        return False
+    return bool(re.search(r"上传|并同步|同步(?:到?(?:腾讯文档|测试表|正式表)|表格|在线表)", text))
 
 
 def requested_yongfeng_sinter_upload(message: str) -> bool:
@@ -125,7 +146,9 @@ def requested_yongfeng_sinter_sync_console(message: str) -> bool:
     text = re.sub(r"\s+", "", str(message or "").lower())
     if not text:
         return False
-    if any(tok in text for tok in ("打包带", "钢卷", "废钢", "扣杂", "错判", "镔鑫", "盛隆")):
+    if "烧结矿" not in text and ("镔鑫" in text or "废钢" in text):
+        return False
+    if any(tok in text for tok in ("打包带", "钢卷", "扣杂", "错判", "盛隆")):
         if "烧结矿" not in text and "腾讯文档" not in text:
             return False
     # 排除常规「生成 ... 准确率报表」任务

@@ -260,7 +260,11 @@ def _existing_image(
     station: str,
     image_index: int,
 ) -> Optional[Path]:
-    """续传：规范文件名命中，或同工位同「第几张」的旧文件（列表顺序变了也能跳过）。"""
+    """续传：规范文件名命中，或同工位同「第几张」的旧文件（列表顺序变了也能跳过）。
+
+    旧料型名（如 unknown / 无人工）命中的文件会顺带改成当前规范名，
+    这样现场新增料型后重跑，已有图片也会得到纠正。
+    """
     candidates = [dest]
     if truck_dir.is_dir():
         for path in truck_dir.iterdir():
@@ -278,6 +282,13 @@ def _existing_image(
             if not path.is_file() or path.stat().st_size <= 0:
                 continue
             if _looks_like_image(path.read_bytes()[:16]):
+                if path != dest:
+                    try:
+                        if not dest.exists():
+                            path.rename(dest)
+                            return dest
+                    except OSError:
+                        pass
                 return path
             path.unlink()
         except OSError:

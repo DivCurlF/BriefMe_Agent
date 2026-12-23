@@ -9,7 +9,7 @@ from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
-from agent.intent_policy import requested_yongfeng_sinter_upload
+from agent.intent_policy import requested_binxin_scrap_upload, requested_yongfeng_sinter_upload
 from . import config, recovery, estimates, history_ui
 from .records import elapsed
 from .messages import human_error as _human_error, permission_denied, remaining_text
@@ -912,7 +912,8 @@ class ChatUploadBar:
         return _ask_history(history), *self._controls(token)
 
     def auto_upload(self, session, history, state):
-        run_id = ((session or {}).get("current_run") or {}).get("run_id")
+        run = (session or {}).get("current_run") or {}
+        run_id = run.get("run_id")
         # 若本轮对话明确触发「烧结矿同步管理 / 续传与恢复」，在对话内按需弹出操作块（不启动 Edge）
         if (
             self.result is not None
@@ -943,10 +944,19 @@ class ChatUploadBar:
             return
 
         path = generated_report(session)
-        if not config.DOC_URL or not path or session.get("pending_auth"):
-            yield self.gr.skip()
-            return
-        if not requested_yongfeng_sinter_upload(_run_user_message(session, history, run_id)):
+        msg = _run_user_message(session, history, run_id)
+        yongfeng = bool(path) and requested_yongfeng_sinter_upload(msg)
+        if any(item.get("source_tool") == "scrap_inlet_outlet" for item in run.get("artifacts") or []):
+            binxin = requested_binxin_scrap_upload(msg)
+            if binxin == yongfeng:
+                yield self.gr.skip()
+                return
+            if binxin:
+                from agent.scrap.sheet_sync import ui_bridge as scrap
+
+                yield from scrap.auto_upload(self, session, history, state, run_id, msg)
+                return
+        if not config.DOC_URL or not yongfeng or session.get("pending_auth"):
             yield self.gr.skip()
             return
         try:
@@ -961,19 +971,33 @@ class ChatUploadBar:
                 return
             state["offered"] = True
             ticket = {"path": str(source), "sha256": digest, "artifact": path}
+        original_run_id = run_id
         prediction = estimates.notice(ticket["path"], ticket["sha256"])
+        if not self._current(session, state, original_run_id):
+            yield self.gr.skip()
+            return
         notice = _AUTO_UPLOAD_NOTICE.format(url=config.DOC_URL, estimate=prediction)
         reply_notice = {"role": "assistant", "content": notice.replace("\n", "  \n")}
         session.setdefault("messages", []).append(reply_notice)
         history = [*(history or []), reply_notice]
         yield history, *self._controls()
-        if state.get("run_id") != (session.get("current_run") or {}).get("run_id"):
+        yield from self._finish_upload(session, history, state, ticket, original_run_id)
+
+    @staticmethod
+    def _current(session, state, original_run_id):
+        return (original_run_id and state.get("run_id") == original_run_id
+                and (session.get("current_run") or {}).get("run_id") == original_run_id)
+
+    def _finish_upload(self, session, history, state, ticket, original_run_id):
+        if not self._current(session, state, original_run_id):
             return
         message = _chat_sync(ticket)
-        if state.get("run_id") == (session.get("current_run") or {}).get("run_id"):
+        if self._current(session, state, original_run_id):
+            controls = self._post_sync_outputs(ticket, original_run_id)
+        if self._current(session, state, original_run_id):
             reply = {"role": "assistant", "content": message.replace("\n", "  \n")}
             session.setdefault("messages", []).append(reply)
-            yield [*history, reply], *self._post_sync_outputs(ticket, state.get("run_id"))
+            yield [*history, reply], *controls
         else:
             self.gr.Info(f"上一轮永锋报表同步结果\n{message}", duration=None)
 
@@ -998,23 +1022,18 @@ class ChatUploadBar:
         return _chat_exchange(session, history, "不了", answer), *self._controls()
 
     def proceed(self, session, history, state, token):
+        original_run_id = state.get("run_id")
         ticket = self._claim(session, state, token)
         if not ticket:
             yield self.gr.skip()
             return
         prediction = estimates.notice(ticket["path"], ticket["sha256"])
+        if not self._current(session, state, original_run_id):
+            yield self.gr.skip()
+            return
         history = _chat_exchange(session, history, "继续", _CONTINUE_NOTICE.format(estimate=prediction))
         yield history, *self._controls()
-        if state.get("run_id") != (session.get("current_run") or {}).get("run_id"):
-            return
-        message = _chat_sync(ticket)
-        # 同步期间若已清空聊天或发起新任务，不能用旧聊天快照覆盖新消息。
-        if state.get("run_id") == (session.get("current_run") or {}).get("run_id"):
-            reply = {"role": "assistant", "content": message.replace("\n", "  \n")}
-            session.setdefault("messages", []).append(reply)
-            yield [*history, reply], *self._post_sync_outputs(ticket, state.get("run_id"))
-        else:
-            self.gr.Info(f"上一轮永锋报表同步结果\n{message}", duration=None)
+        yield from self._finish_upload(session, history, state, ticket, original_run_id)
 
     def _check_recovery(self, action, session, history, rec_state):
         if (not rec_state or not rec_state.get("has_backup") or
@@ -1145,20 +1164,24 @@ class ChatUploadBar:
             if not isinstance(first, tuple):
                 yield self.gr.skip()
                 return
+            stage_labels = state.get("stage_labels")
             yield *self.progress.render(), *first
             for frame in self.progress.stream(
                 lambda: action, len(outputs),
                 lambda: state.get("run_id") == run_id and
                 (session.get("current_run") or {}).get("run_id") == run_id,
+                stage_labels=stage_labels,
             ):
                 yield *frame[len(outputs):], *frame[:len(outputs)]
 
+        uploads = []
         for event in events:
             if self.progress:
-                event.then(ask, inputs, [*self.progress.outputs, *outputs],
-                           show_progress="minimal", api_visibility="private")
+                upload = event.then(ask, inputs, [*self.progress.outputs, *outputs],
+                                    show_progress="minimal", api_visibility="private")
             else:
-                event.then(self.ask, inputs, outputs, queue=False, **private)
+                upload = event.then(self.ask, inputs, outputs, queue=False, **private)
+            uploads.append(upload)
         self.no.click(self.decline, [*inputs, self.token], outputs, queue=False, **private)
 
         def proceed(session, history, state, token):
@@ -1214,6 +1237,7 @@ class ChatUploadBar:
             self.tsv_btn.click(on_tsv, [session, chatbot, self.rec_state], outputs, queue=False, **private)
             self.cancel_rec.click(on_cancel_recovery, [session, chatbot, self.rec_state, self.rec_token],
                                   outputs, **rec_opts)
+        return uploads
 
 
 def _recover(action, ticket=None, *, expected=None, outcome=None):

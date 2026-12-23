@@ -35,14 +35,14 @@ def check_document(page):
 
 
 @speed.timed("save_wait")
-def wait_saved(page, sheet, *, timeout=reader.SYNC_TIMEOUT_S):
+def wait_saved(page, sheet, *, timeout=reader.SYNC_TIMEOUT_S, guard=None):
     """自动保存说明不是提交回执；还需刷新和导出复核。"""
     deadline = time.monotonic() + timeout
     since = None
     hold = 0.45 if speed.fast() else 0.8
     poll = 0.12 if speed.fast() else 0.15
     while time.monotonic() < deadline:
-        reader.require_active(page, sheet)
+        (guard or reader.require_active)(page, sheet)
         if is_login_required(page):
             raise RuntimeError("登录失效，写入状态待确认")
         errors = page.get_by_text(re.compile("保存失败|同步失败|网络已断开|离线编辑"))

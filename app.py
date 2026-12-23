@@ -900,7 +900,13 @@ def _image_summary_html(run: Optional[Dict]) -> str:
         return '<div class="output-empty">本次任务暂未生成错判图或图片包</div>'
     detail = []
     if images:
-        detail.append(f"{len(images)} 张错判图")
+        weekly = {item.get("path") for item in run.get("artifacts", [])
+                  if item.get("source_tool") == "scrap_inlet_outlet" and item.get("kind") == "image"}
+        shots = sum(path in weekly for path, _ in images)
+        if shots:
+            detail.append(f"{shots} 张周报截图")
+        if len(images) > shots:
+            detail.append(f"{len(images) - shots} 张错判图")
     if packages:
         detail.append(f"{len(packages)} 个图片包")
     return (
@@ -1703,9 +1709,10 @@ def _quick_prompt_catalog(
                     "按废钢种类（重废、中废等）分别统计一段时间的识别情况，导出 Excel 并附一段总结。想换时间段就改起止日期。",
                 ),
                 "近 7 天废钢检判统计表+周报": (
-                    f"生成 {complete_week_start} 到 {complete_week_end} 的"
+                    f"生成并上传 {complete_week_start} 到 {complete_week_end} 的"
                     "【镔鑫】废钢检判统计表+周报",
-                    "合并赛迪（AI 判级）和用友（人工判级）两套系统的数据，生成检判统计表 Excel 和周报文字。想换时间段就改起止日期。",
+                    "合并赛迪和用友数据，生成统计表 Excel 和周报文字，自动上传腾讯文档并截取周报高清图。"
+                    "删掉「并上传」即可仅生成本地文件。",
                 ),
             },
             "球机图像下载": {
@@ -3295,6 +3302,14 @@ footer { display: none !important; }
     gap: 8px;
     margin: 0 0 12px;
 }
+.sinter-steps.scrap-steps {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+@media (max-width: 720px) {
+    .sinter-steps.scrap-steps {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
 .sinter-step {
     display: flex;
     align-items: center;
@@ -3649,6 +3664,59 @@ footer { display: none !important; }
     .sinter-weekly-shots {
         grid-template-columns: 1fr;
     }
+}
+.scrap-weekly-shots {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 12px;
+    min-width: 0;
+}
+.scrap-weekly-shots .scrap-shot-all {
+    grid-column: 1 / -1;
+}
+.gradio-container .sinter-result .scrap-weekly-shots .scrap-shot-frame {
+    overflow: hidden;
+    border-radius: 8px;
+    border: 1px solid #dfe6ef;
+    background: #ffffff;
+    transition: border-color .15s ease;
+}
+.gradio-container .sinter-result .scrap-weekly-shots .scrap-shot-frame:hover {
+    border-color: var(--bm-blue);
+}
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview,
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview:hover {
+    overflow: auto;
+    max-width: 100%;
+    max-height: 480px;
+    border: none !important;
+    border-radius: 0 !important;
+}
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview::-webkit-scrollbar-track {
+    background: #f5f7fa;
+}
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 4px;
+}
+.gradio-container .sinter-result .scrap-weekly-shots a.sinter-shot-preview::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+}
+.scrap-weekly-shots .sinter-shot-preview img {
+    width: max(100%, 1180px);
+    max-width: none;
+    height: auto;
+    max-height: none;
+    object-fit: contain;
+}
+.scrap-weekly-shots .sinter-shot-acc {
+    padding: 2px 8px;
+    border-radius: 12px;
+    background: #e5efff;
 }
 .sinter-shot-card {
     display: flex;
@@ -7572,11 +7640,12 @@ def build_ui() -> gr.Blocks:
                                     ):
                                         gr.HTML(
                                             '<div class="artifact-panel-head">'
-                                            "<strong>最近 20 张错判渲染图</strong>"
+                                            "<strong>最近生成的图片</strong>"
                                             "</div>",
                                             elem_classes="artifact-panel-head-html",
                                         )
                                         gallery = gr.Gallery(
+                                            label="最近生成的图片",
                                             value=gallery_init,
                                             columns=4,
                                             height=210,
@@ -7710,10 +7779,10 @@ def build_ui() -> gr.Blocks:
             message = (message or "").strip()
             if message:
                 history.append({"role": "user", "content": message})
-            return "", history, *upload_bar.reset(upload_state)
+            return "", history, "", *upload_bar.reset(upload_state)
 
         def _clear_with_upload(session, upload_state):
-            return *clear_chat(session), *upload_bar.reset(upload_state)
+            return *clear_chat(session), "", *upload_bar.reset(upload_state)
 
         def _attach_run_output_dir(session_obj, raw_path: str) -> None:
             if not raw_path or not isinstance(session_obj, dict):
@@ -9328,7 +9397,7 @@ def build_ui() -> gr.Blocks:
             return trigger(
                 _sync_append,
                 inputs=[msg, chatbot, upload_bar.state],
-                outputs=[msg, chatbot, *upload_bar.outputs],
+                outputs=[msg, chatbot, upload_bar.progress.notice, *upload_bar.outputs],
                 queue=False,
             ).then(
                 _cancelled_route_handler,
@@ -9418,7 +9487,17 @@ def build_ui() -> gr.Blocks:
             _wire_submit(msg.submit),
             *cred_submit_events,
         ]
-        upload_bar.bind(submit_events, session, chatbot)
+        def _refresh_upload_outputs(session):
+            if not isinstance(session, dict) or not isinstance(session.get("current_run"), dict):
+                return gr.skip(), gr.skip(), gr.skip()
+            for img_path, _ in image_items(session["current_run"], limit=20):
+                _remember_download_dir(img_path)
+            _sync_allowed_paths(demo)
+            return _output_view(session)[2:5]
+
+        for upload in upload_bar.bind(submit_events, session, chatbot):
+            upload.then(_refresh_upload_outputs, [session], [image_summary, gallery, image_zip_panel],
+                        queue=False, show_progress="hidden", api_visibility="private")
         stop_btn.click(
             None,
             None,
@@ -9440,7 +9519,8 @@ def build_ui() -> gr.Blocks:
         clear_btn.click(
             _clear_with_upload,
             inputs=[session, upload_bar.state],
-            outputs=[msg, chatbot, chat_head_html, session, log_summary, log_history_display, *upload_bar.outputs],
+            outputs=[msg, chatbot, chat_head_html, session, log_summary, log_history_display,
+                     upload_bar.progress.notice, *upload_bar.outputs],
             show_progress="hidden",
             queue=False,
         )

@@ -317,7 +317,7 @@ def ensure_logged_in(
         state = "unknown"
         try:
             page.goto(record_url, wait_until="commit", timeout=int(_remaining(30.0) * 1000))
-            state = _wait_auth_state(page, timeout=_remaining(25.0))
+            state = _wait_auth_state(page, timeout=_remaining(45.0))
         except Exception as exc:
             logger.warning("用友本地会话直达记录页异常，将清理缓存后重新登录: %s", exc)
             state = "error"
@@ -345,7 +345,7 @@ def ensure_logged_in(
     else:
         time.sleep(0.5)
 
-    if not _wait_for_login_form(page, timeout=_remaining(30.0 if force_fresh_login else 45.0)):
+    if not _wait_for_login_form(page, timeout=_remaining(30.0 if force_fresh_login else 60.0)):
         if force_fresh_login:
             _dump_page_info(page, "未渲染登录表单")
             raise RuntimeError("未能加载用友登录页面，请确认用友 VPN 连接正常。")

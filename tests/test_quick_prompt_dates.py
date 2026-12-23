@@ -45,6 +45,13 @@ def test_quick_prompt_week_ranges_use_seven_complete_days():
     assert expected_end in binxin["近 7 天各料型统计+汇报"]
     assert expected_start in binxin["近 7 天废钢检判统计表+周报"]
     assert expected_end in binxin["近 7 天废钢检判统计表+周报"]
+    weekly = binxin["近 7 天废钢检判统计表+周报"]
+    assert weekly.startswith("生成并上传 ")
+    assert "并上传" in catalog["镔鑫钢铁"]["废钢检判"]["近 7 天废钢检判统计表+周报"][1]
+    for route in (is_binxin_image_download, is_binxin_multilabel_pack, is_binxin_merged_pack,
+                  is_shenglong_image_download, is_shenglong_multilabel_pack, is_yongfeng_dataset_upload,
+                  is_yongfeng_image_download, is_yongfeng_multilabel_pack):
+        assert not route(weekly), route.__name__
 
     ballcam = prompts["镔鑫钢铁"]["球机图像下载"]
     assert list(ballcam.keys()) == [

@@ -122,10 +122,19 @@ def _compute_percent(
     return max(min(95, int(floor)), quantized)
 
 
-def _render_progress_card(text, stage, elapsed, paused, eta=None, *, stage_elapsed=None, floor=0):
-    labels = ("检查", "主表", "副表", "验收")
+def _render_progress_card(text, stage, elapsed, paused, eta=None, *, stage_elapsed=None, floor=0,
+                          stage_labels=None):
+    labels = stage_labels or ("检查", "主表", "副表", "验收")
     number = labels.index(stage) if stage in labels else 0
-    percent = _compute_percent(number, elapsed, text, eta=eta, stage_elapsed=stage_elapsed, floor=floor)
+    if stage_labels:
+        # 自定义阶段均分 5%–95%，按阶段内耗时或实际截图进度推进。
+        duration = max(0, elapsed if stage_elapsed is None else stage_elapsed)
+        ratio = duration / (duration + 12)
+        if match := re.search(r"第\s*(\d+)/(\d+)\s*张", text):
+            ratio = min(1, (int(match[1]) - .5) / max(1, int(match[2])))
+        percent = max(min(95, floor), 5 + 5 * round(18 * (number + ratio) / len(labels)))
+    else:
+        percent = _compute_percent(number, elapsed, text, eta=eta, stage_elapsed=stage_elapsed, floor=floor)
     step_items = []
     for i, label in enumerate(labels):
         if i < number:
@@ -137,7 +146,7 @@ def _render_progress_card(text, stage, elapsed, paused, eta=None, *, stage_elaps
         step_items.append(
             f'<div class="sinter-step is-{state}">'
             f'<i class="sinter-step-node" aria-hidden="true">{node}</i>'
-            f'<span class="{state}">{label}</span>'
+            f'<span class="{state}">{escape(label)}</span>'
             f"</div>"
         )
     steps = "".join(step_items)
@@ -162,15 +171,16 @@ def _render_progress_card(text, stage, elapsed, paused, eta=None, *, stage_elaps
         f'<div class="sinter-bar-track" aria-hidden="true">'
         f'<span class="sinter-bar-fill is-p{percent}" style="width:{percent}%"></span>'
         f"</div>"
-        f'<div class="sinter-steps">{steps}</div>'
+        f'<div class="sinter-steps{" scrap-steps" if len(labels) == 6 else ""}">{steps}</div>'
         f'<div class="sinter-progress-msg">{escape(text)}</div>'
         f"</section>"
     )
     return html, percent
 
 
-def progress_card(text, stage, elapsed, paused, eta=None, *, stage_elapsed=None, floor=0):
-    html, _ = _render_progress_card(text, stage, elapsed, paused, eta=eta, stage_elapsed=stage_elapsed, floor=floor)
+def progress_card(text, stage, elapsed, paused, eta=None, *, stage_elapsed=None, floor=0, stage_labels=None):
+    html, _ = _render_progress_card(text, stage, elapsed, paused, eta=eta, stage_elapsed=stage_elapsed,
+                                    floor=floor, stage_labels=stage_labels)
     return html
 
 
@@ -227,7 +237,7 @@ class ProgressControls:
               for _, extra in zip(self.buttons, self._btn_classes)),
         )
 
-    def stream(self, run, output_count, current=lambda: True):
+    def stream(self, run, output_count, current=lambda: True, *, stage_labels=None):
         updates = Queue()
         stopped = threading.Event()
         started = time.monotonic()
@@ -282,6 +292,8 @@ class ProgressControls:
                     kind, value, token = updates.get(timeout=1 if last else None)
                 except Empty:
                     kind, value, token = last
+                if not current():
+                    return
                 if kind == "done":
                     break
                 if kind == "error":
@@ -299,10 +311,11 @@ class ProgressControls:
                     stage_started = now
                 card, percent = _render_progress_card(
                     text, stage, now - started, bool(token), eta,
-                    stage_elapsed=now - stage_started, floor=high_water,
+                    stage_elapsed=now - stage_started, floor=high_water, stage_labels=stage_labels,
                 )
                 high_water = max(high_water, percent)
                 yield *skip, *self.render(card, token)
-            yield *skip, *self.render()
+            if current():
+                yield *skip, *self.render()
         finally:
             stopped.set()

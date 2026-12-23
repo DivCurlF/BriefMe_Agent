@@ -31,6 +31,8 @@ def human_error(raw):
         return "单元格尚未就绪或受保护。"
     if "计划外" in text or "禁止覆盖" in text:
         return "发现计划外修改，已停止以避免覆盖。"
+    if "上次操作待核查" in text:
+        return "上次同步记录待核查，已拦截本次自动写入以避免重复追加。"
     first = text.splitlines()[0]
     if (not re.search(r"[\u4e00-\u9fff]", first) or
             re.search(r"\\|(?<!\d)/|\.json|\.xlsx|\.py\b|[a-zA-Z]{6,}|[<>]", first)):

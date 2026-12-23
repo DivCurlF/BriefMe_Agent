@@ -82,6 +82,19 @@ def test_failure_releases_browser_without_retry(edge):
     assert edge.closed.is_set()
 
 
+@pytest.mark.parametrize("stale_reference", [False, True])
+def test_reopen_after_close(edge, stale_reference):
+    pool = edge.pool
+    pool.execute(edge.opener, lambda _: None)
+    old, jobs = pool.thread, pool.jobs
+    pool.close()
+    assert pool.thread is None and not old.is_alive()
+    if stale_reference:
+        pool.thread = old
+    assert pool.execute(edge.opener, lambda _: "new") == "new"
+    assert pool.thread is not old and pool.jobs is not jobs
+
+
 def test_cancel_closes_only_current_window_and_keeps_worker_available(edge):
     first = edge.pool.execute(edge.opener, lambda page: page, keep=lambda _: True)
     edge.pool.release_idle()
